@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="sv">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Prognoser och batterischeman · Energisimulator</title>
+    <link rel="stylesheet" href="/energi/style.css">
+    <link rel="stylesheet" href="/prognoser/schedule.css">
+    <script type="module" src="/energi/schedule.mjs"></script>
+</head>
+<body>
+<main>
+    <nav class="schedule-nav" aria-label="Appvyer"><a href="/">← Emulatorn</a><a href="/energi">Ekonomisk översikt</a></nav>
+    <h1>Prognoser och batterischeman</h1>
+    <p>Simulera ett representativt dygn i Fresta med historiska SE3-priser. Välj 8 eller 16 schemapunkter med lika många laddningar som urladdningar. Dina ändringar sparas separat för varje variant i den här webbläsaren.</p>
+    <button type="button" class="profile-button" id="open-november-scenario" aria-haspopup="dialog" disabled>Testa november 2026</button>
+    <div id="schedule-picker" class="schedule-picker" aria-label="Välj säsong och dagtyp"></div>
+    <section aria-labelledby="schedule-title">
+        <div class="table-tools schedule-title">
+            <h2 id="schedule-title">Batterischema</h2>
+            <button type="button" class="profile-button" id="reset-schedule" disabled>Återställ förslag</button>
+        </div>
+        <p id="schedule-data" role="status">Läser historiska kvartsvärden…</p>
+        <div id="schedule-content" hidden>
+            <dl class="schedule-totals" id="schedule-totals"></dl>
+            <div class="schedule-chart" id="schedule-chart"></div>
+            <p id="schedule-status" role="status"></p>
+            <div class="table-scroll" tabindex="0" role="region" aria-label="Redigerbara laddnings- och urladdningsrader">
+                <table id="schedule-table">
+                    <thead><tr>
+                        <th scope="col">Åtgärd</th><th scope="col">Från</th><th scope="col">Till</th>
+                        <th scope="col">Laddkälla</th><th scope="col">Nivågräns</th><th scope="col">Snittspotpris <small>kr/kWh · klicka för underlag</small></th>
+                        <th scope="col">Energi <small>kWh</small></th><th scope="col">Kostnad eller värde <small>kr</small></th>
+                    </tr></thead>
+                    <tbody id="schedule-rows"></tbody>
+                </table>
+            </div>
+            <details>
+                <summary>Så räknas förslaget och värdet</summary>
+                <ul>
+                    <li>Varje kvart använder medelpriset för samma klockslag, säsong och dagtyp. Underlaget är avslutade dagar med 96 sparade SE3-spotpriser exklusive moms. Helg betyder lördag och söndag. Varje datum har samma vikt och pristoppar på enstaka datum slår därför bara delvis igenom i snittet.</li>
+                    <li>Batteriet rymmer 20 kWh, börjar på 5 % och laddar med högst 6 kW och urladdar med högst 3 kW. Förslagen avslutar dygnet på 5 %. Nivågränsen stoppar laddning vid angiven maxnivå eller urladdning vid angiven miniminivå.</li>
+                    <li>Vintern räknas utan solel. Övriga förslag använder medelvärdet av beräknat solöverskott per kvart över dagar med historiskt väder. Kl. 09–16 reserveras laddningen för solöverskott. På vår och höst lämnar förslaget minst 5 kWh ledigt kl. 09. Sommarförslaget prioriterar att minska exporten kl. 10–15, därefter dygnets spotprisresultat. Solöverskottet som kan laddas avrundas nedåt i steg om 0,05 kWh.</li>
+                    <li>Laddkostnad och urladdningsvärde räknas med kvartens spotpris. Lagrad solel värderas till den försäljningsintäkt som annars hade uppstått. Urladdningens värde omfattar både undvikna köp och möjlig försäljning. Dygnsvinsten är differensen före nätavgifter, skatter, batteriförluster och slitage. Med en annan slutnivå än 5 % har du energi kvar som inte värderas i dygnsvinsten.</li>
+                </ul>
+            </details>
+        </div>
+    </section>
+    <dialog id="november-scenario" class="november-scenario" aria-labelledby="november-title">
+        <header class="dialog-header">
+            <h2 id="november-title">November 2026 · Schema planerat dagen före</h2>
+            <form method="dialog"><button>Stäng</button></form>
+        </header>
+        <dl class="schedule-totals" id="november-totals"></dl>
+        <p id="november-status" role="status"></p>
+        <p>Varje dygn får ett eget schema med upp till åtta laddningar och åtta urladdningar från dygnets publicerade SE3-priser. Det fasta höstschemat använder dina sparade 16-punktsrader där de finns. Båda körs med samma spotpriser och samma uppskattade solöverskott från november 2025.</p>
+        <details>
+            <summary>Så jämförs resultaten</summary>
+            <p>Dygnstestet börjar på 5 % varje dag. Det dagsoptimerade schemat slutar på 5 %. Energi kvar i det fasta schemat vid dygnsslut värderas till sista kvartens spotpris. Dagsplaneringen kan använda alla timmar när den historiska novemberprofilen saknar användbart solöverskott. Dessutom visas hur dagsplaneringen hade gått med höstens solfönster kvar kl. 09–16.</p>
+            <p>Ekonomisk översikt visar batteriets besparing med den vyns aktiva batteriprofiler och löpande laddnivå. Spotpriserna är exklusive moms och jämförelsen räknar före nätavgifter, batteriförluster och slitage.</p>
+        </details>
+        <h3>Resultat per dygn</h3>
+        <div class="table-scroll price-evidence-table" tabindex="0" role="region" aria-label="Novemberresultat per dygn">
+            <table>
+                <thead><tr><th scope="col">Datum</th><th scope="col">Planerat dagen före</th><th scope="col">Fast höstschema</th><th scope="col">Skillnad</th><th scope="col">Dagsplanerat med solfönster</th></tr></thead>
+                <tbody id="november-days"></tbody>
+            </table>
+        </div>
+        <section id="november-detail" aria-labelledby="november-detail-title" hidden>
+            <h3 id="november-detail-title" tabindex="-1"></h3>
+            <p id="november-detail-summary"></p>
+            <div class="schedule-chart" id="november-chart"></div>
+            <div class="table-scroll price-evidence-table" tabindex="0" role="region" aria-label="Laddnings- och urladdningspass">
+                <table>
+                    <thead><tr><th scope="col">Schema</th><th scope="col">Åtgärd</th><th scope="col">Tid</th><th scope="col">Energi <small>kWh</small></th><th scope="col">Snittspotpris <small>kr/kWh</small></th><th scope="col">Kostnad eller värde <small>kr</small></th></tr></thead>
+                    <tbody id="november-blocks"></tbody>
+                </table>
+            </div>
+            <details id="november-quarter-details">
+                <summary>Alla 96 kvartar och laddnivåer</summary>
+                <div class="table-scroll price-evidence-table" tabindex="0" role="region" aria-label="Kvartpriser och laddnivåer för valt datum">
+                    <table>
+                        <thead><tr><th scope="col">Kvart</th><th scope="col">Spotpris <small>kr/kWh</small></th><th scope="col">Planerat dagen före <small>% vid kvartens slut</small></th><th scope="col">Fast schema <small>% vid kvartens slut</small></th></tr></thead>
+                        <tbody id="november-quarters"></tbody>
+                    </table>
+                </div>
+            </details>
+        </section>
+    </dialog>
+    <dialog id="schedule-price-dialog" aria-labelledby="schedule-price-title">
+        <header class="dialog-header">
+            <h2 id="schedule-price-title">Historiskt prisunderlag</h2>
+            <form method="dialog"><button>Stäng</button></form>
+        </header>
+        <p id="schedule-price-summary"></p>
+        <p>Som underlag används samma klockslag på varje datum. Priserna är SE3-spotpriser i kr/kWh exklusive moms. Öppna ett datum för att se de enskilda kvartsvärdena.</p>
+        <details id="schedule-price-quarter-details">
+            <summary>Snitt per klockslag över alla datum</summary>
+            <div class="table-scroll price-evidence-table" tabindex="0" role="region" aria-label="Historiskt snitt per kvart">
+                <table>
+                    <thead><tr><th scope="col">Kvart</th><th scope="col">Snittpris</th></tr></thead>
+                    <tbody id="schedule-price-quarters"></tbody>
+                </table>
+            </div>
+        </details>
+        <h3>Priser per datum</h3>
+        <div class="table-scroll price-evidence-table" tabindex="0" role="region" aria-label="Datumen bakom snittpriset">
+            <table>
+                <thead><tr><th scope="col">Datum</th><th scope="col">Snittpris</th><th scope="col">Lägsta kvart</th><th scope="col">Högsta kvart</th></tr></thead>
+                <tbody id="schedule-price-days"></tbody>
+            </table>
+        </div>
+    </dialog>
+</main>
+</body>
+</html>

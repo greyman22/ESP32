@@ -1,0 +1,337 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Virtual camera sensor — esp-emu</title>
+<style>
+  :root { color-scheme: dark; }
+  body { font: 14px ui-monospace, Menlo, monospace; margin: 0; padding: 24px;
+         background: #12121a; color: #e6e4de; }
+  h1 { font-size: 16px; margin: 0 0 4px; }
+  .sub { color: #8d8a96; margin: 0 0 18px; max-width: 70ch; line-height: 1.5; }
+  .row { display: flex; gap: 14px; align-items: flex-start; flex-wrap: wrap; margin-bottom: 14px; }
+  button { font: inherit; background: #24232c; color: inherit; border: 1px solid #3a3844;
+           border-radius: 4px; padding: 10px 22px; cursor: pointer; }
+  button:disabled { opacity: .45; cursor: default; }
+  #frame { image-rendering: pixelated; background: #05070a; border: 1px solid #2a2932;
+           border-radius: 4px; width: 320px; height: 240px; display: block; }
+  .panel { display: flex; flex-direction: column; gap: 6px; }
+  .cap { font-size: 11px; letter-spacing: .09em; text-transform: uppercase; color: #75727e; }
+  #log { background: #0d0d13; border: 1px solid #2a2932; border-radius: 5px;
+         padding: 12px; height: 34vh; overflow: auto; white-space: pre-wrap; font-size: 12.5px; }
+  .ok { color: #6fd08c; } .warn { color: #e0b062; } .dim { color: #75727e; }
+  #pick { display: none; flex-direction: column; gap: 8px; margin-bottom: 14px; }
+  #pick label { display: flex; gap: 10px; align-items: center; }
+</style>
+
+<h1>A camera sensor the firmware captures from</h1>
+<p class="sub">WebAssembly modules in one tab. The emulator runs real ESP32-S3
+firmware (<code>?chip=esp32p4</code> for ESP32-P4); <code>ov2640.wasm</code>, built
+from <code>examples/parts/ov2640</code>, models an OV2640 camera sensor on the DVP
+bus (GPIO 4 to 15) with SCCB on GPIO 16 and 17. On ESP32-P4,
+<code>ov5647.wasm</code> is an OV5647 on the MIPI CSI link as well. The firmware
+programs each sensor over SCCB and receives its frames through the stock
+<code>esp_driver_cam</code>; this page draws the DVP frames the firmware received.
+A sensor sends its colour bars until it is shown a picture: in JPEG mode this
+page shows it a test card, and <em>Show the webcam</em> shows it your camera in
+whatever mode the firmware programmed, at the sensor's own rate: the page sends
+the picture's colours and the part makes its own layout of them.</p>
+
+<div id="pick">
+  <span class="dim">Pick the files this page runs: <code>test_apps/camera_part</code>
+  built for the chip (its merged flash image), and the parts built from
+  <code>examples/parts/ov2640</code> (and on ESP32-P4 <code>examples/parts/ov5647</code>).</span>
+  <label>Firmware (.bin) <input type="file" id="fw-file" accept=".bin"></label>
+  <label>OV2640 (.wasm) <input type="file" id="ov2640-file" accept=".wasm"></label>
+  <label id="ov5647-label">OV5647 (.wasm) <input type="file" id="ov5647-file" accept=".wasm"></label>
+  <div><button id="start" disabled>Start</button></div>
+</div>
+<div class="row">
+  <div class="panel">
+    <span class="cap" id="frame-cap">DVP frame received</span>
+    <canvas id="frame" width="320" height="240"></canvas>
+  </div>
+  <div class="panel">
+    <span class="cap">status</span>
+    <span class="dim" id="status">loading…</span>
+    <button id="webcam" disabled>Show the webcam</button>
+  </div>
+</div>
+<div id="log"></div>
+
+<script type="module">
+import init, { WasmEmulator } from "./pkg/esp_emu.js";
+import { CosimPump } from "./cosim.js";
+
+const chip = new URLSearchParams(location.search).get("chip") === "esp32p4" ? "esp32p4" : "esp32s3";
+const p4 = chip === "esp32p4";
+
+const log = document.getElementById("log");
+const put = (s, cls = "") => {
+  const d = document.createElement("div");
+  if (cls) d.className = cls;
+  d.textContent = s;
+  log.appendChild(d);
+  log.scrollTop = log.scrollHeight;
+};
+
+// Playwright reads these rather than scraping the log. `lines` holds whole
+// lines only; `drawn` counts the frames drawn, `bars` the colour at the
+// centre of each bar of the last one, as [r, g, b] from its RGB565; `shown`
+// is the last JPEG this page showed a sensor, its length and CRC32.
+const state = { chip, ready: false, uart: "", lines: [], drawn: 0, bars: [], shown: null, error: null };
+window.__demo = state;
+
+const statusEl = document.getElementById("status");
+const canvas = document.getElementById("frame");
+const ctx = canvas.getContext("2d");
+if (!p4) document.getElementById("ov5647-label").style.display = "none";
+
+function fail(text) {
+  state.error = text;
+  statusEl.textContent = "failed";
+  put(text, "warn");
+}
+
+/** A frame the firmware received: RGB565, low byte first (`RGBR`). */
+function draw(bytes, width, height) {
+  if (bytes.length !== width * height * 2) return;
+  canvas.width = width;
+  canvas.height = height;
+  const img = ctx.createImageData(width, height);
+  const rgb = (i) => {
+    const v = bytes[2 * i] | (bytes[2 * i + 1] << 8);
+    return [(v >> 11) << 3, ((v >> 5) & 0x3f) << 2, (v & 0x1f) << 3];
+  };
+  for (let i = 0; i < width * height; i++) {
+    const [r, g, b] = rgb(i);
+    img.data.set([r, g, b, 255], i * 4);
+  }
+  ctx.putImageData(img, 0, 0);
+  const row = (height >> 1) * width;
+  state.bars = [...Array(8).keys()].map((n) => rgb(row + ((2 * n + 1) * width >> 4)));
+  state.drawn++;
+}
+
+/** CRC-32 as zlib and esp_rom_crc32_le(0, ...) compute it. */
+function crc32(bytes) {
+  let crc = ~0;
+  for (const b of bytes) {
+    crc ^= b;
+    for (let k = 0; k < 8; k++) crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1));
+  }
+  return ~crc >>> 0;
+}
+
+const fourccName = (f) => String.fromCharCode(f & 255, (f >> 8) & 255, (f >> 16) & 255, (f >>> 24) & 255);
+
+/** RGB888 of a canvas's RGBA: what a sensor part is shown, and makes its own
+ * layout of (`esp_part::camera::convert`), so the page converts nothing. */
+function rgb888(rgba) {
+  const out = new Uint8Array((rgba.length / 4) * 3);
+  for (let i = 0, j = 0; i < rgba.length; i += 4) {
+    out[j++] = rgba[i];
+    out[j++] = rgba[i + 1];
+    out[j++] = rgba[i + 2];
+  }
+  return out;
+}
+
+/** A test card: a grid and the size, so a frame shown twice is the same bytes. */
+function testCard(w, h) {
+  const c = new OffscreenCanvas(w, h);
+  const g = c.getContext("2d");
+  g.fillStyle = "#1b3a5c";
+  g.fillRect(0, 0, w, h);
+  g.strokeStyle = "#e6e4de";
+  for (let x = 0; x < w; x += 40) { g.beginPath(); g.moveTo(x + 0.5, 0); g.lineTo(x + 0.5, h); g.stroke(); }
+  for (let y = 0; y < h; y += 40) { g.beginPath(); g.moveTo(0, y + 0.5); g.lineTo(w, y + 0.5); g.stroke(); }
+  g.fillStyle = "#f0c060";
+  g.font = "bold 28px sans-serif";
+  g.fillText(`${w} x ${h}`, 16, h / 2);
+  return c;
+}
+
+async function fetchBytes(url) {
+  const res = await fetch(url, { cache: "reload" });
+  return res.ok ? await res.arrayBuffer() : null;
+}
+
+/**
+ * The firmware and the parts, as bytes: served next to this page when they
+ * are there (a release's www/ carries them), otherwise picked by the person.
+ */
+async function inputs() {
+  const fw = await fetchBytes(p4 ? "./_camera_p4_fw.bin" : "./_camera_fw.bin");
+  const ov2640 = await fetchBytes("./ov2640.wasm");
+  const ov5647 = p4 ? await fetchBytes("./ov5647.wasm") : null;
+  if (fw && ov2640 && (ov5647 || !p4)) return { fw, ov2640, ov5647 };
+
+  const pick = document.getElementById("pick");
+  const ids = ["fw-file", "ov2640-file"].concat(p4 ? ["ov5647-file"] : []);
+  const files = ids.map((id) => document.getElementById(id));
+  const start = document.getElementById("start");
+  pick.style.display = "flex";
+  statusEl.textContent = "waiting for files";
+  const ready = () => { start.disabled = !files.every((f) => f.files.length); };
+  for (const f of files) f.onchange = ready;
+  await new Promise((r) => { start.onclick = r; });
+  pick.style.display = "none";
+  statusEl.textContent = "loading…";
+  const [fwB, ov2640B, ov5647B] = await Promise.all(files.map((f) => f.files[0].arrayBuffer()));
+  return { fw: fwB, ov2640: ov2640B, ov5647: ov5647B ?? null };
+}
+
+try {
+  await init();
+  const files = await inputs();
+
+  // Where the board puts them, as examples/boards/camera/board.json and
+  // camera-p4/board.json do.
+  const dvpPins = { D0: 4, D1: 5, D2: 6, D3: 7, D4: 8, D5: 9, D6: 10, D7: 11,
+                    PCLK: 12, VSYNC: 13, HREF: 14, XCLK: 15, SIOC: 16, SIOD: 17 };
+  const board = { camera: { module: files.ov2640, pins: dvpPins } };
+  if (p4) board.csi = { module: files.ov5647, pins: { SIOC: 16, SIOD: 17 } };
+
+  const attached = new Set();
+  const parts = {};
+  for (const name of Object.keys(board)) {
+    const worker = new Worker("./part-worker.js", { type: "module" });
+    const chan = new MessageChannel();
+    worker.onmessage = (ev) => {
+      const m = ev.data;
+      if (m.type === "loaded") put(`${name} loaded: ${m.name}`, "dim");
+      else if (m.type === "ready") {
+        put(`${name} attached to ${m.chip}`, "ok");
+        attached.add(name);
+      } else if (m.type === "error") fail(`${name}: ${m.text}`);
+    };
+    parts[name] = { worker, chan };
+  }
+
+  const emu = new WasmEmulator(chip);
+  emu.load_default_rom();
+  emu.load_firmware(new Uint8Array(files.fw));
+  // The frames the firmware receives are kept for this page.
+  emu.camera_attach_host_sink(true);
+
+  const ports = {};
+  for (const [name, p] of Object.entries(parts)) ports[name] = { port: p.chan.port1, worker: p.worker };
+  const pump = new CosimPump(emu, ports);
+  for (const [name, p] of Object.entries(parts)) {
+    p.worker.postMessage(
+      { type: "start", port: p.chan.port2, module: board[name].module, config: { pins: board[name].pins } },
+      [p.chan.port2, board[name].module],
+    );
+  }
+
+  // Every sensor attaches before the firmware runs: it probes them over SCCB
+  // in its first milliseconds, and a transaction nobody claims is a NACK.
+  if (!(await pump.pumpUntil(() => attached.size === Object.keys(board).length, 8000))) {
+    fail("the parts did not all attach within 8 s");
+  } else {
+    state.ready = true;
+    statusEl.textContent = "running";
+    put("emulator + parts attached, running firmware", "dim");
+  }
+
+  // What each sensor asks to be shown, asked again before each picture: the
+  // firmware reprograms it. Each sensor is fed at its own rate, one picture
+  // at a time, the next asked for only once the part has answered the last.
+  // A JPEG-mode sensor is shown a test card once per mode; with the webcam
+  // on, every sensor gets the webcam.
+  let webcam = null;
+  const shownFor = {};
+  const feed = {};
+  for (const [name, p] of Object.entries(parts)) {
+    feed[name] = { busy: false, last: 0, fps: 15, warned: null };
+    p.worker.addEventListener("message", async (ev) => {
+      const m = ev.data;
+      const fd = feed[name];
+      if (m.type === "video_in") {
+        fd.busy = false;
+        if (!m.ok && fd.warned !== m.error) put(`${name}: ${m.error}`, "warn");
+        fd.warned = m.ok ? null : m.error;
+        return;
+      }
+      if (m.type !== "video_format") return;
+      const f = m.format;
+      if (!f) {
+        if (m.error && fd.warned !== m.error) put(`${name}: ${m.error}`, "warn");
+        if (m.error) fd.warned = m.error;
+        fd.busy = false;
+        return;
+      }
+      fd.fps = f.fps || 15;
+      const key = `${f.width}x${f.height}/${f.fourcc}`;
+      const jpeg = fourccName(f.fourcc) === "JPEG";
+      let source = null;
+      if (webcam) {
+        source = new OffscreenCanvas(f.width, f.height);
+        source.getContext("2d").drawImage(webcam, 0, 0, f.width, f.height);
+      } else if (jpeg && shownFor[name] !== key) {
+        source = testCard(f.width, f.height);
+      }
+      if (!source) {
+        fd.busy = false;
+        return;
+      }
+      shownFor[name] = key;
+      let bytes;
+      if (jpeg) {
+        bytes = new Uint8Array(await (await source.convertToBlob({ type: "image/jpeg", quality: 0.85 })).arrayBuffer());
+        state.shown = { len: bytes.length, crc: crc32(bytes) };
+      } else {
+        bytes = rgb888(source.getContext("2d").getImageData(0, 0, f.width, f.height).data);
+      }
+      p.worker.postMessage({ type: "video_in", buf: bytes.buffer }, [bytes.buffer]);
+    });
+  }
+  setInterval(() => {
+    const now = performance.now();
+    for (const [name, p] of Object.entries(parts)) {
+      const fd = feed[name];
+      if (fd.busy || now - fd.last < 1000 / fd.fps) continue;
+      fd.busy = true;
+      fd.last = now;
+      p.worker.postMessage({ type: "video_format" });
+    }
+  }, 10);
+  const webcamBtn = document.getElementById("webcam");
+  webcamBtn.disabled = !navigator.mediaDevices;
+  webcamBtn.onclick = async () => {
+    try {
+      const video = document.createElement("video");
+      video.srcObject = await navigator.mediaDevices.getUserMedia({ video: true });
+      await video.play();
+      webcam = video;
+      webcamBtn.disabled = true;
+      put("showing the webcam to the sensors", "ok");
+    } catch (e) {
+      put(`no webcam: ${e && e.message || e}`, "warn");
+    }
+  };
+
+  // The newest frame the firmware received, drawn as it took it.
+  setInterval(() => {
+    let frame = null;
+    while (emu.camera_sink_len() > 0) frame = emu.camera_frame_drain();
+    if (!frame) return;
+    const fmt = emu.camera_frame_format();
+    draw(frame, fmt >>> 20, (fmt >>> 8) & 0xfff);
+  }, 100);
+
+  let tail = "";
+  pump.start((out) => {
+    state.uart += out;
+    const lines = (tail + out).split("\n");
+    tail = lines.pop();
+    for (const raw of lines) {
+      const line = raw.trimEnd();
+      if (!line) continue;
+      state.lines.push(line);
+      put(line, /^(OV2640|OV5647|DVP frame|CSI frame|JPEG frame|CAMERA_PART)/.test(line) ? "ok" : "");
+    }
+  }, (e) => fail(String(e && e.message || e)));
+} catch (e) {
+  fail(String(e && e.message || e));
+}
+</script>

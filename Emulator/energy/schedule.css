@@ -1,0 +1,59 @@
+.schedule-nav, .schedule-picker { display: flex; flex-wrap: wrap; gap: .55rem 1rem; }
+.schedule-picker { margin: 1.35rem 0; gap: .6rem; }
+.schedule-season {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: .3rem;
+    min-width: 10rem;
+    margin: 0;
+    padding: .3rem .55rem .55rem;
+    border: 1px solid #cad7d3;
+    border-radius: .55rem;
+}
+.schedule-season legend { padding-inline: .3rem; font-weight: 650; }
+.profile-button { cursor: pointer; }
+.schedule-picker [aria-pressed="true"] { background: #19493f; color: white; border-color: #19493f; }
+.schedule-title { margin-bottom: .15rem; }
+.schedule-title h2 { margin: 0; }
+.schedule-totals { display: flex; flex-wrap: wrap; gap: .5rem; margin-block: 1rem; }
+.schedule-totals > div { background: white; border: 1px solid #cad7d3; border-radius: .55rem; padding: .5rem .85rem; }
+.schedule-totals dt { color: #35534b; font-size: .88rem; }
+.schedule-totals dd { margin: 0; font-size: 1.2rem; font-weight: 650; }
+.schedule-chart { margin-bottom: .8rem; background: white; border: 1px solid #cad7d3; border-radius: .55rem; overflow-x: auto; }
+.schedule-chart svg { display: block; width: 100%; min-width: 550px; }
+.schedule-chart text { font: 13px system-ui, sans-serif; fill: #35534b; }
+.schedule-chart .level-line { fill: none; stroke: #174e42; stroke-width: 2.8; }
+.schedule-chart .grid-line { stroke: #dae6e1; }
+.schedule-chart .limit-line { stroke: #76908b; stroke-dasharray: 4 3; }
+.schedule-chart .charge-band { fill: #b7dfd0; }
+.schedule-chart .discharge-band { fill: #f3cdaa; }
+#schedule-table input, #schedule-table select { font: inherit; padding: .2rem .35rem; box-sizing: border-box; }
+#schedule-table input[type="number"] { width: 5.5rem; }
+#schedule-table tr[data-action="charge"] th { border-left: 4px solid #3a997f; color: #14584d; }
+#schedule-table tr[data-action="discharge"] th { border-left: 4px solid #bf7341; color: #7a421c; }
+#schedule-status:empty { display: none; }
+#schedule-status { color: #714a16; }
+.price-evidence-table { max-height: 36vh; }
+.price-details-button {
+    font: inherit;
+    color: #12594d;
+    border: 0;
+    background: transparent;
+    cursor: pointer;
+    padding: .18rem .3rem;
+    text-decoration: underline;
+    text-underline-offset: .15em;
+}
+.price-evidence-values {
+    list-style: none;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr));
+    gap: .25rem .9rem;
+    margin: .25rem 0;
+    padding: 0;
+    text-align: left;
+}
+.price-evidence-values li { margin: 0; }
+.november-scenario { width: min(94vw, 1050px); }
+.schedule-chart .comparison-line { fill: none; stroke: #814827; stroke-width: 2; stroke-dasharray: 6 4; }
+@media (max-width: 700px) { .schedule-season { min-width: 0; } }

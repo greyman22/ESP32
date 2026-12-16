@@ -1,0 +1,27 @@
+/.esp32-git/
+/.codex/
+/.agents/
+/.aws/
+/.env
+/.env.*
+
+# Lokal konfiguration
+wifi_local.h
+ota_ide_config.h
+ota_config.h
+/Verktyg/
+
+# Mätdata, databaser och arkiv
+/Importdata/
+/Arkiv/
+*.sqlite3
+*.sqlite3-*
+
+# Byggresultat och cache
+__pycache__/
+*.py[cod]
+*.bin
+*.elf
+*.map
+*.s
+*.zip

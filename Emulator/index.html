@@ -1,0 +1,493 @@
+<!doctype html><html lang="sv"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ESP32 · Emulator</title>
+<style>body{font:16px/1.5 system-ui;color:#18323a;background:#f1f5f4;margin:0}main{max-width:1100px;margin:auto;padding:2rem}h1{margin:0 0 1rem}button,select,input{font:inherit;padding:.45rem .7rem;border:1px solid #87999d;border-radius:4px}button{cursor:pointer;background:white}#run{background:#14584d;color:white}section{padding:1rem;background:white;border-radius:8px;min-width:0}article{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:1rem}iframe,pre{box-sizing:border-box;width:100%;height:22rem;border:1px solid #c8d2cf}pre{overflow:auto;white-space:pre-wrap;background:#10292e;color:#b9f4d0;padding:.75rem}iframe{background:white}details{margin:.8rem 0}#build-info{margin:0 0 1rem}.upload-row{display:flex;align-items:center;gap:.6rem;flex-wrap:wrap}#build-log,#upload-log{height:9rem;margin:.5rem 0 0}#upload-progress{width:min(100%,14rem)}label{display:inline-block}small{display:block} @media(max-width:750px){article{grid-template-columns:1fr}main{padding:1rem}}
+@media(min-width:751px){article{grid-template-columns:minmax(0,1fr) minmax(0,1fr) minmax(calc(375px + 2rem),1fr)}}
+.physical-viewport{overflow-x:auto}
+#physical{display:block;width:375px;height:667px;border:0;margin-inline:auto}
+#guest.phone-preview{display:block;width:min(100%,375px);height:549px;margin:auto}
+</style>
+<main><h1>ESP32-S3-emulator 1.0</h1>
+<nav aria-label="Appvyer" style="display:flex;flex-wrap:wrap;gap:.5rem;margin-bottom:1rem">
+    <button id="open-energy-overview" type="button">Ekonomisk översikt</button>
+    <button id="open-energy-schedules" type="button">Prognoser och batterischeman</button>
+    <button id="archive-sync" type="button">Ladda ner arkiverade data från kortet</button>
+</nav>
+<small id="archive-status" role="status"></small>
+<pre id="archive-log" style="height:8rem" hidden></pre>
+<details>
+  <summary>Exportera datorns kvartsarkiv</summary>
+  <form action="/api/quarter-archive/csv" class="upload-row">
+    <label>Från <input type="date" name="from"></label>
+    <label>Till <input type="date" name="to"></label>
+    <button type="submit">Hämta CSV</button>
+  </form>
+</details>
+<label>Projekt <select id="sketch"><option value="">Laddar projekt …</option></select></label> <button id="build" disabled>Bygg (Validera)</button> <button id="run">Starta emulering</button> <button id="stop" disabled>Stoppa</button> <button id="upload" type="button" disabled>Ladda upp via Wi-Fi</button>
+<small id="build-availability" role="status" hidden></small>
+<small id="upload-hint"></small>
+<div id="data-options" hidden>
+  <small id="modbus-status" role="status"></small>
+  <small id="p1-status" role="status"></small>
+  <small id="btc-bridge-status" role="status"></small>
+  <small id="solar-today-status" role="status"></small>
+  <small id="solar-history-status" role="status"></small>
+</div>
+
+<p id="status" role="status">Laddar projekten i Skisser.</p>
+<div id="build-work" hidden>
+  <progress id="build-progress" aria-label="Kompilering pågår" hidden></progress>
+  <small id="build-status" role="status"></small>
+  <small id="build-activity" hidden></small>
+  <small id="build-source-note" hidden></small>
+  <ul id="build-changes" aria-label="Ändrade källfiler" hidden></ul>
+  <details id="build-details"><summary>Bygglogg</summary><pre id="build-log"></pre></details>
+</div>
+<div id="build-info" hidden>
+  <div class="upload-row">
+    <small id="upload-build-label" hidden>Bygg-ID <code id="upload-build"></code> · Kort 192.168.1.198</small>
+    <progress id="upload-progress" max="100" value="0" aria-label="Uppladdningsförlopp" hidden></progress>
+  </div>
+  <small id="upload-status" role="status"></small>
+  <details id="upload-details" hidden><summary>Uppladdningslogg</summary><pre id="upload-log"></pre></details>
+</div>
+<article><section><h2>Emulerat kort</h2><small>Serielogg · UART0 <span id='cpu'></span></small><pre id="log"></pre></section>
+<section><h2>Emulerad webbläsare</h2>
+<button id="reload" disabled>Ladda om</button>
+<small id="http-status" role="status">Starta emuleringen för att ansluta.</small>
+<iframe sandbox="allow-popups allow-popups-to-escape-sandbox" id="guest" title="Sidan från den emulerade ESP32:an"></iframe></section>
+<section><h2>Fysisk webbläsare</h2><a href="http://192.168.1.198/" target="_blank" rel="noopener">Öppna 192.168.1.198 i egen flik</a>
+<small id="board-version" role="status">Läser kortets version.</small>
+<button id="physical-reload" type="button">Ladda om</button>
+<small id="physical-update" role="status">Väntar på uppdatering från kortets webbsida.</small>
+<div class="physical-viewport"><iframe id="physical" sandbox="allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox" title="Det fysiska kortets webbsida" src="http://192.168.1.198/"></iframe></div></section></article></main>
+<script type="module">
+const el=id=>document.getElementById(id);
+el('open-energy-overview').onclick = () => location.assign('/energi');
+el('open-energy-schedules').onclick = () => location.assign('/prognoser');
+const sketches = new Map();
+const picker = el('sketch');
+const buildButton = el('build');
+let currentBuildProject;
+let buildCheck = 0;
+const isSolarEdge = () => sketches.get(picker.value)?.solar === true;
+const buildInfo = el('build-info');
+const upload = el('upload');
+const uploadStatus = el('upload-status');
+const uploadProgress = el('upload-progress');
+const uploadLog = el('upload-log');
+let selectedBuild, selectedImage, boardImage;
+let locked = false;
+let boardReachable = false;
+let readingBoard = false;
+const physical = el('physical');
+const physicalUpdate = el('physical-update');
+const boardPage = new URL(physical.getAttribute('src'), location.href);
+let lastPhysicalLoad = Date.now();
+let lastPhysicalUpdate = 0;
+
+function reloadPhysical() {
+  lastPhysicalLoad = Date.now();
+  const url = new URL(boardPage);
+  url.searchParams.set('preview', lastPhysicalLoad);
+  physical.src = url.href;
+}
+el('physical-reload').onclick = reloadPhysical;
+window.addEventListener('message', event => {
+  if (event.origin !== boardPage.origin || event.source !== physical.contentWindow || event.data?.type !== 'esp32-board-view') return;
+  lastPhysicalUpdate = Date.now();
+  const time = new Date(lastPhysicalUpdate).toLocaleTimeString('sv-SE');
+  physicalUpdate.textContent = 'Senast hämtad kl. ' + time + (event.data.changed ? ' · Nya värden' : '');
+});
+
+function updateUploadButton() {
+  const matching = Boolean(selectedImage && boardImage === selectedImage);
+  upload.disabled = locked || !isSolarEdge() || !selectedBuild || matching;
+  el('upload-build-label').hidden = !selectedBuild;
+  el('upload-hint').textContent = !isSolarEdge() ? 'Välj SolarEdgeMonitor för Wi-Fi-uppladdning.'
+    : matching ? 'Samma bygge körs redan på kortet.'
+    : selectedBuild ? '' : 'Starta emuleringen med det bygge du vill testa och ladda upp.';
+}
+
+function updateBuildButton() {
+  const project = picker.value;
+  const current = Boolean(project && currentBuildProject === project);
+  buildButton.disabled = locked || current || !sketches.has(project);
+  const hint = el('build-availability');
+  hint.hidden = !current;
+  hint.textContent = current ? 'Ett aktuellt bygge finns. Välj Starta emulering.' : '';
+}
+
+async function refreshBuildStatus() {
+  const project = picker.value;
+  if (locked || !sketches.has(project)) return;
+  const check = ++buildCheck;
+  let current = false;
+  try {
+    const response = await fetch('/build/status/' + encodeURIComponent(project), {cache:'no-store'});
+    current = response.ok && (await response.json()).current === true;
+  } catch { /* Leave Build available if status is unavailable. */ }
+  if (check !== buildCheck || picker.value !== project || locked) return;
+  currentBuildProject = current ? project : undefined;
+  updateBuildButton();
+}
+
+async function refreshBoard() {
+  if (readingBoard) return;
+  readingBoard = true;
+  const label = el('board-version');
+  try {
+    const response = await fetch('/board/version', {cache:'no-store'});
+    if (!response.ok) throw new Error();
+    const card = await response.json();
+    const now = Date.now();
+    if ((!boardReachable || boardImage !== card.digest) && card.digest) {
+      reloadPhysical();
+    } else if (now - Math.max(lastPhysicalLoad, lastPhysicalUpdate) >= 30000) {
+      reloadPhysical();
+      physicalUpdate.textContent = 'Webbvyn laddas om. Väntar på bekräftelse från kortet.';
+    }
+    boardReachable = true;
+    boardImage = card.digest;
+    const version = card.version ? 'Bygge ' + card.version : 'Bygg-ID saknas i kortets firmware';
+    label.textContent = version + (card.installed ? ' · Installerad ' + card.installed : ' · Installationstid saknas');
+  } catch {
+    boardReachable = false;
+    boardImage = undefined;
+    label.textContent = 'Kunde inte läsa versionen från kortet.';
+  } finally {
+    readingBoard = false;
+    updateUploadButton();
+  }
+}
+const modbusStatus = el('modbus-status');
+const btcBridgeStatus = el('btc-bridge-status');
+const p1Status = el('p1-status');
+const solarTodayStatus = el('solar-today-status');
+const solarHistoryStatus = el('solar-history-status');
+const updateModbusOptions = () => {
+  el('data-options').hidden = !isSolarEdge();
+  buildInfo.hidden = !isSolarEdge();
+  el('guest').classList.toggle('phone-preview', isSolarEdge());
+};
+let worker;
+let retryTimer, responseTimer, dashboardRefreshTimer, previewUrl;
+let requestId = 0;
+let chunks = [];
+let responseSize = 0;
+const webStatus = el('http-status');
+function requestPage(attempts = 12) {
+  clearTimeout(retryTimer);
+  clearTimeout(responseTimer);
+  if (!worker) return;
+  chunks = [];
+  responseSize = 0;
+  webStatus.textContent = 'Ansluter till port 80 på emulerad ESP32…';
+  worker.postMessage({type:'http_get',id:++requestId});
+  responseTimer = setTimeout(() => retryPage(attempts), 4000);
+  remainingAttempts = attempts;
+}
+let remainingAttempts = 0;
+function retryPage(attempts) {
+  requestId++;
+  clearTimeout(responseTimer);
+  clearTimeout(retryTimer);
+  if (!worker) return;
+  webStatus.textContent = attempts > 1 ? 'Väntar på webbservern…' : 'Webbservern svarade inte på port 80.';
+  if (attempts > 1) retryTimer = setTimeout(() => requestPage(attempts - 1), 2500);
+}
+function showResponse() {
+  clearTimeout(responseTimer);
+  if (!responseSize) {
+    retryPage(remainingAttempts);
+    return;
+  }
+  const bytes = new Uint8Array(responseSize);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.length;
+  }
+  const text = new TextDecoder().decode(bytes);
+  const end = text.indexOf('\r\n\r\n');
+  if (end < 0 || !text.startsWith('HTTP/')) {
+    webStatus.textContent = 'ESP32 svarade med ett ogiltigt HTTP-svar.';
+    return;
+  }
+  const headers = text.slice(0, end);
+  const mime = /^content-type:\s*([^;\r\n]+)/im.exec(headers)?.[1].trim().toLowerCase();
+  if (previewUrl) URL.revokeObjectURL(previewUrl);
+  const bodyOffset = new TextEncoder().encode(text.slice(0,end+4)).length;
+  previewUrl = URL.createObjectURL(new Blob([bytes.subarray(bodyOffset)], {
+    type: mime === 'text/html' ? 'text/html;charset=utf-8' : 'text/plain;charset=utf-8'
+  }));
+  el('guest').src = previewUrl;
+  webStatus.textContent = headers.split('\r\n')[0];
+}
+el('reload').onclick = () => requestPage();
+
+async function streamAction(path, type, value, onLine) {
+  const response = await fetch(path, {
+    method:'POST', headers:{'Content-Type':'text/plain', ...type}, body:value,
+  });
+  if (!response.ok) throw new Error(await response.text());
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let pending = '';
+  while (true) {
+    const {value, done} = await reader.read();
+    if (done) throw new Error('Kontakten med emulatorns server bröts.');
+    pending += decoder.decode(value, {stream:true});
+    const lines = pending.split('\n');
+    pending = lines.pop();
+    for (const line of lines) {
+      const event = JSON.parse(line);
+      if ('exit' in event) return event.exit;
+      onLine(event.line);
+    }
+  }
+}
+
+function appendLog(log, text) {
+  log.textContent = (log.textContent + text + '\n').slice(-20000);
+  log.scrollTop = log.scrollHeight;
+}
+
+const archiveSync = document.getElementById('archive-sync');
+const archiveStatus = document.getElementById('archive-status');
+const archiveLog = document.getElementById('archive-log');
+archiveSync.addEventListener('click', async () => {
+  archiveSync.disabled = true;
+  archiveStatus.textContent = 'Hämtar färdiga dygn från kortet …';
+  archiveLog.textContent = '';
+  archiveLog.hidden = false;
+  try {
+    const exit = await streamAction('/api/quarter-archive/sync', {'X-Quarter-Archive':'sync'}, '',
+      line => appendLog(archiveLog, line));
+    archiveStatus.textContent = exit === 0 ? 'Överföringen är klar.' : 'Överföringen avslutades med fel. Se loggen.';
+  } catch (error) {
+    archiveStatus.textContent = error.message;
+  } finally {
+    archiveSync.disabled = false;
+  }
+});
+
+function buildActivity(line) {
+  const library = /^Compiling library "([^"]+)"/.exec(line)?.[1];
+  if (library) return 'Kompilerar biblioteket ' + library;
+  if (line.startsWith('Detecting libraries')) return 'Letar upp bibliotek';
+  if (line.startsWith('Generating function prototypes')) return 'Förbereder skissens funktioner';
+  if (line.startsWith('Compiling sketch')) return 'Kompilerar skissen';
+  if (line.startsWith('Compiling libraries')) return 'Kompilerar bibliotek';
+  if (line.startsWith('Compiling core')) return 'Kompilerar ESP32-kärnan';
+  if (line.startsWith('Linking')) return 'Länkar programmet';
+  if (line.startsWith('Creating ESP32')) return 'Skapar firmwarefilen';
+  if (line.startsWith('Kontrollerar och sparar')) return line;
+  if (line.startsWith('Using previously compiled file:')) {
+    return 'Återanvänder ' + line.split(/[\\/]/).pop();
+  }
+  if (/(?:^|\s)-[cE](?:\s|$)/.test(line)) {
+    const args = line.match(/"[^"]*"|\S+/g) || [];
+    const source = args.reverse().find(arg => /\.(?:c|cc|cpp|cxx|s)(?:\.merged)?"?$/i.test(arg));
+    if (source) {
+      const file = source.replace(/"$/, '').split(/[\\/]/).pop().replace(/\.ino\.cpp(?:\.merged)?$/, '.ino');
+      return (/\s-E(?:\s|$)/.test(line) ? 'Förbehandlar ' : 'Kompilerar ') + file;
+    }
+  }
+  return '';
+}
+
+upload.onclick = async () => {
+  const buildId = selectedBuild;
+  if (upload.disabled || !buildId || !confirm('Ladda upp bygg-ID ' + buildId.slice(0,12) + ' till 192.168.1.198? Kortet startas om.')) return;
+  busy(true);
+  uploadLog.textContent = '';
+  uploadProgress.value = 0;
+  uploadProgress.hidden = false;
+  el('upload-details').hidden = false;
+  uploadStatus.textContent = 'Startar Wi-Fi-uppladdningen.';
+  try {
+    const exit = await streamAction('/deploy/ide', {'X-Emulator-Deploy':'wifi'}, buildId, line => {
+      appendLog(uploadLog, line);
+      const percentage = /([0-9]{1,3})%/.exec(line);
+      if (percentage) {
+        uploadProgress.value = Number(percentage[1]);
+        uploadStatus.textContent = 'Laddar upp bygg-ID ' + buildId.slice(0,12) + '.';
+      }
+    });
+    if (exit === 0) {
+      uploadProgress.value = 100;
+      uploadStatus.textContent = 'Uppladdningen är klar. Läser kortets version efter omstarten.';
+      setTimeout(refreshBoard, 2500);
+    } else {
+      uploadStatus.textContent = 'Uppladdningen misslyckades. Se uppladdningsloggen.';
+      el('upload-details').open = true;
+    }
+  } catch (error) {
+    uploadStatus.textContent = error.message || 'Kunde inte nå Wi-Fi-uppladdaren.';
+  } finally {
+    busy(false);
+  }
+};
+
+buildButton.onclick = async () => {
+  const project = sketches.get(picker.value);
+  if (!project || buildButton.disabled) return;
+  stop();
+  clearSelectedBuild();
+  busy(true);
+  const progress = el('build-progress');
+  const status = el('build-status');
+  const activity = el('build-activity');
+  const sourceNote = el('build-source-note');
+  const changes = el('build-changes');
+  const log = el('build-log');
+  const started = Date.now();
+  const updateTimer = () => {
+    status.textContent = 'Bygger ' + project.name + ' · ' + Math.floor((Date.now() - started) / 1000) + ' s';
+  };
+  log.textContent = '';
+  activity.textContent = 'Startar Arduino CLI …';
+  activity.hidden = false;
+  sourceNote.hidden = true;
+  changes.replaceChildren();
+  changes.hidden = true;
+  el('build-details').open = false;
+  el('build-work').hidden = false;
+  progress.hidden = false;
+  updateTimer();
+  const timer = setInterval(updateTimer, 1000);
+  try {
+    const exit = await streamAction('/build/ide', {'X-Emulator-Build':'arduino'}, project.name, line => {
+      appendLog(log, line);
+      if (line.startsWith('Källfiler: ')) {
+        sourceNote.textContent = line;
+        sourceNote.hidden = false;
+      } else if (/^(Tillagd|Ändrad|Borttagen): /.test(line)) {
+        const change = document.createElement('li');
+        change.textContent = line;
+        changes.append(change);
+        changes.hidden = false;
+      } else {
+        const phase = buildActivity(line);
+        if (phase) activity.textContent = phase;
+      }
+    });
+    if (exit !== 0) throw new Error('Bygget misslyckades. Se byggloggen.');
+    currentBuildProject = project.name;
+    status.textContent = 'Bygget är klart.';
+    el('status').textContent = 'Starta emuleringen för att testa det färdiga bygget.';
+  } catch (error) {
+    status.textContent = error.message;
+    el('build-details').open = true;
+  } finally {
+    clearInterval(timer);
+    progress.hidden = true;
+    activity.hidden = true;
+    busy(false);
+    refreshBuildStatus();
+  }
+};
+
+function clearSelectedBuild() {
+  selectedBuild = undefined;
+  selectedImage = undefined;
+  uploadStatus.textContent = '';
+  uploadProgress.hidden = true;
+  el('upload-details').hidden = true;
+  updateUploadButton();
+}
+
+function stop(){if(worker)worker.terminate();worker=null;el('stop').disabled=true;modbusStatus.textContent='';btcBridgeStatus.textContent='';
+solarTodayStatus.textContent='';solarHistoryStatus.textContent='';p1Status.textContent='';
+clearTimeout(retryTimer);clearTimeout(responseTimer);clearTimeout(dashboardRefreshTimer);
+el('reload').disabled=true;el('guest').removeAttribute('src');
+if(previewUrl)URL.revokeObjectURL(previewUrl);
+previewUrl=null;webStatus.textContent='Starta emuleringen för att ansluta.';}
+function busy(v) {
+  locked = v;
+  el('run').disabled = v || !sketches.has(picker.value);
+  updateBuildButton();
+  picker.disabled = v;
+  updateUploadButton();
+}
+el('stop').onclick=()=>{stop();el('status').textContent='Emuleringen stoppad.';};
+el('sketch').onchange=()=>{stop();clearSelectedBuild();updateModbusOptions();currentBuildProject=undefined;updateBuildButton();refreshBuildStatus();el('log').textContent='';el('status').textContent='Starta emuleringen för att köra valt IDE-bygge.';};
+async function loadProjects() {
+  busy(true);
+  try {
+    const response = await fetch('/projects');
+    if (!response.ok) throw new Error();
+    for (const project of await response.json()) sketches.set(project.name, project);
+    const names = [...sketches.keys()].sort((a,b) => a === 'SolarEdgeMonitor' ? -1 : b === 'SolarEdgeMonitor' ? 1 : a.localeCompare(b));
+    picker.replaceChildren(...names.map(name => new Option(name, name)));
+    el('status').textContent = names.length ? 'Bygg projektet eller starta emuleringen med ett befintligt bygge.' : 'Inga Arduino-projekt hittades i Skisser.';
+    updateModbusOptions();
+  } catch {
+    el('status').textContent = 'Kunde inte läsa projektlistan. Starta om emulatorn.';
+  } finally {
+    busy(false);
+    refreshBuildStatus();
+  }
+}
+loadProjects();
+refreshBoard();
+setInterval(refreshBoard, 15000);
+setInterval(refreshBuildStatus, 8000);
+el('run').onclick=async()=>{stop();clearSelectedBuild();busy(true);el('log').textContent='';el('status').textContent='Laddar ESP32-S3…';
+try{
+const sketch = sketches.get(picker.value);
+const bridgeDashboard = isSolarEdge();
+const response = await fetch(sketch.route);
+if (!response.ok) throw Error(response.status === 503 ? await response.text() : 'Kunde inte hämta IDE-bygget (HTTP '+response.status+').');
+const buildId = response.headers.get('X-Firmware-SHA256');
+const image = response.headers.get('X-App-SHA256');
+const firmware = await response.arrayBuffer();
+const hdr=new Uint8Array(firmware);if(hdr[0]!==233 || hdr[12]!==9 || hdr[13]!==0 || hdr[0x8000]!==170 || hdr[0x8001]!==80)throw Error('Byggfilen från IDE är ogiltig för ESP32-S3.');
+let wifi={ssid:'ESP32-Webbtest',password:'webbtest123'};
+if(!sketch.testWifi){
+const settings=await fetch('/wifi',{headers:{'X-Emulator-Config':'wifi'},cache:'no-store'});
+if(!settings.ok)throw Error(settings.status===422?await settings.text():'Starta om emulatorn för att läsa Wi-Fi från .env.');
+wifi=await settings.json();
+}
+worker=new Worker('/motor/worker.js');const w=worker;
+w.onerror=e=>{el('status').textContent=e.message;stop();};
+w.onmessage=({data:m})=>{if(worker!==w)return;
+if(m.type==='ready')w.postMessage({type:'load',chip:'esp32s3',firmware,ssid:wifi.ssid,password:wifi.password,bridgeDashboard},[firmware]);
+if(m.type==='loaded'){w.postMessage({type:'start'});if(buildId){
+  selectedBuild = buildId;
+  selectedImage = image;
+  updateUploadButton();
+  refreshBoard();
+  el('upload-build').textContent = buildId.slice(0,12);
+  uploadStatus.textContent = '';
+  uploadProgress.hidden = true;
+  el('upload-details').hidden = true;
+}el('reload').disabled=false;requestPage();el('status').textContent='Kör '+sketch.name+' på emulerad ESP32-S3.';if(bridgeDashboard)modbusStatus.textContent='Väntar på första Modbus-svaret.';}
+if(m.type==='modbus_status')modbusStatus.textContent=m.message;
+if(m.type==='solar_energy_status'){
+  const status=m.period==='today' ? solarTodayStatus : solarHistoryStatus;
+  const prefix=m.period==='today' ? 'Idag: ' : 'Historik: ';
+  status.textContent=m.ok ? m.message : prefix+m.message;
+}
+if(m.type==='btc_status' || m.type==='news_status' || m.type==='p1_status' || m.type==='dashboard_energy_status' || (m.type==='solar_energy_status' && m.ok)){
+  if(m.type==='btc_status')btcBridgeStatus.textContent=m.message;
+  if(m.type==='p1_status')p1Status.textContent=m.message;
+  clearTimeout(dashboardRefreshTimer);
+  dashboardRefreshTimer=setTimeout(()=>{
+    const guest = el('guest');
+    if(worker===w && document.activeElement!==guest && !guest.matches(':hover')) requestPage();
+  },700);
+}
+if(m.type==='http_data' && m.id===requestId){
+  responseSize += m.bytes.length;
+  if(responseSize <= 1024*1024) chunks.push(m.bytes);
+  else { stop(); webStatus.textContent='HTTP-svaret är större än 1 MB.'; }
+}
+if(m.type==='http_end' && m.id===requestId)showResponse();
+if(m.type==='fault'){stop();webStatus.textContent='Emuleringen stannade före HTTP-svaret.';}
+if(m.type==='snapshot' && m.pcs?.length)el('cpu').textContent=' · PC 0x'+Number(m.pcs[0]).toString(16);
+if(m.type==='error'){el('status').textContent=m.message;stop();}
+if(m.type==='uart_output'){const out=el('log');out.textContent=(out.textContent+m.data).slice(-20000);out.scrollTop=out.scrollHeight;}};
+w.postMessage({type:'init',wasmUrl:new URL('/motor/pkg/esp_emu.js',location.href).href});el('stop').disabled=false;
+}catch(e){el('status').textContent=e.message;}finally{busy(false);}};
+</script>

@@ -1,0 +1,225 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Virtual OLED screen — esp-emu</title>
+<style>
+  :root { color-scheme: dark; }
+  body { font: 14px ui-monospace, Menlo, monospace; margin: 0; padding: 24px;
+         background: #12121a; color: #e6e4de; }
+  h1 { font-size: 16px; margin: 0 0 4px; }
+  .sub { color: #8d8a96; margin: 0 0 18px; max-width: 66ch; line-height: 1.5; }
+  .row { display: flex; gap: 14px; align-items: flex-start; flex-wrap: wrap; margin-bottom: 14px; }
+  button { font: inherit; background: #24232c; color: inherit; border: 1px solid #3a3844;
+           border-radius: 4px; padding: 10px 22px; cursor: pointer; }
+  button:hover:not(:disabled) { background: #2f2e39; }
+  button:disabled { opacity: .45; cursor: default; }
+  /* The glass at twice its size. Nearest-neighbour: these are pixels, and
+     smoothing them would draw a panel that is not there. */
+  #screen { image-rendering: pixelated; background: #05070a; border: 1px solid #2a2932;
+            border-radius: 4px; width: 256px; height: 128px; display: block; }
+  .panel { display: flex; flex-direction: column; gap: 6px; }
+  .cap { font-size: 11px; letter-spacing: .09em; text-transform: uppercase; color: #75727e; }
+  #log { background: #0d0d13; border: 1px solid #2a2932; border-radius: 5px;
+         padding: 12px; height: 34vh; overflow: auto; white-space: pre-wrap; font-size: 12.5px; }
+  .ok { color: #6fd08c; } .warn { color: #e0b062; } .dim { color: #75727e; }
+  #pick { display: none; flex-direction: column; gap: 8px; margin-bottom: 14px; }
+  #pick label { display: flex; gap: 10px; align-items: center; }
+</style>
+
+<h1>An OLED screen the firmware draws on</h1>
+<p class="sub">Three WebAssembly modules in one tab. The emulator runs real ESP32-C3
+firmware; <code>ssd1306.wasm</code>, built from <code>examples/parts/ssd1306</code>,
+models an SSD1306 OLED module at 0x3C on I2C (SCL GPIO 6, SDA GPIO 5), and
+<code>pushbutton.wasm</code> a button on GPIO 9. The firmware draws with the stock
+<code>esp_driver_i2c</code>; this page asks the screen what it shows through
+<code>part_render</code> and draws that. Press the button and the firmware redraws.</p>
+
+<div id="pick">
+  <span class="dim">Pick the three files this page runs. The firmware is
+  <code>test_apps/oled_button</code> built for esp32c3 (its merged flash image);
+  the parts are <code>ssd1306.wasm</code> and <code>pushbutton.wasm</code>, built
+  from <code>examples/parts/ssd1306</code> and <code>examples/parts/pushbutton</code>.</span>
+  <label>Firmware (.bin) <input type="file" id="fw-file" accept=".bin"></label>
+  <label>Screen (.wasm) <input type="file" id="oled-file" accept=".wasm"></label>
+  <label>Button (.wasm) <input type="file" id="button-file" accept=".wasm"></label>
+  <div><button id="start" disabled>Start</button></div>
+</div>
+<div class="row">
+  <div class="panel">
+    <span class="cap">SSD1306 · 0x3C</span>
+    <canvas id="screen" width="128" height="64"></canvas>
+  </div>
+  <div class="panel">
+    <span class="cap">button · GPIO 9</span>
+    <button id="press" disabled>Press</button>
+    <span class="dim" id="status">loading…</span>
+  </div>
+</div>
+<div id="log"></div>
+
+<script type="module">
+import init, { WasmEmulator } from "./pkg/esp_emu.js";
+import { CosimPump } from "./cosim.js";
+
+const log = document.getElementById("log");
+const put = (s, cls = "") => {
+  const d = document.createElement("div");
+  if (cls) d.className = cls;
+  d.textContent = s;
+  log.appendChild(d);
+  log.scrollTop = log.scrollHeight;
+};
+
+// Playwright reads these rather than scraping the log. `lines` holds whole
+// lines only: output arrives in pieces. `lit` is how many pixels the last
+// picture lit, `frames` how many pictures the screen handed out.
+const state = { ready: false, uart: "", lines: [], lit: 0, frames: 0, error: null };
+window.__demo = state;
+
+const pressBtn = document.getElementById("press");
+const statusEl = document.getElementById("status");
+const canvas = document.getElementById("screen");
+const ctx = canvas.getContext("2d");
+const img = ctx.createImageData(128, 64);
+
+function fail(text) {
+  state.error = text;
+  statusEl.textContent = "failed";
+  put(text, "warn");
+}
+
+/**
+ * Draw a picture from the screen, in the layout examples/parts/ssd1306 states:
+ * a bit a pixel, rows top to bottom, 16 bytes a row, the most significant bit
+ * leftmost, 1 lit.
+ */
+function draw(bytes) {
+  let lit = 0;
+  for (let y = 0; y < 64; y++) {
+    for (let x = 0; x < 128; x++) {
+      const on = (bytes[y * 16 + (x >> 3)] >> (7 - (x & 7))) & 1;
+      const i = (y * 128 + x) * 4;
+      // An OLED gives off its own light: an unlit pixel is the dark panel.
+      img.data[i] = on ? 0x8c : 0x07;
+      img.data[i + 1] = on ? 0xe0 : 0x09;
+      img.data[i + 2] = on ? 0xff : 0x0e;
+      img.data[i + 3] = 255;
+      lit += on;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  state.lit = lit;
+  state.frames++;
+}
+
+/** The bytes at `url`, or null when the server does not have it. */
+async function fetchBytes(url) {
+  const res = await fetch(url, { cache: "reload" });
+  return res.ok ? await res.arrayBuffer() : null;
+}
+
+/**
+ * The firmware and the two parts, as bytes. Served next to this page when they
+ * are there (a release's www/ and Pages carry them; in a checkout someone put
+ * them there). Otherwise picked by the person.
+ */
+async function inputs() {
+  const fw = await fetchBytes("./_oled_fw.bin");
+  const oled = await fetchBytes("./ssd1306.wasm");
+  const button = await fetchBytes("./pushbutton.wasm");
+  if (fw && oled && button) return { fw, oled, button };
+
+  const pick = document.getElementById("pick");
+  const files = ["fw-file", "oled-file", "button-file"].map((id) => document.getElementById(id));
+  const start = document.getElementById("start");
+  pick.style.display = "flex";
+  statusEl.textContent = "waiting for files";
+  const ready = () => { start.disabled = !files.every((f) => f.files.length); };
+  for (const f of files) f.onchange = ready;
+  await new Promise((r) => { start.onclick = r; });
+  pick.style.display = "none";
+  statusEl.textContent = "loading…";
+  const [fwB, oledB, buttonB] = await Promise.all(files.map((f) => f.files[0].arrayBuffer()));
+  return { fw: fwB, oled: oledB, button: buttonB };
+}
+
+try {
+  await init();
+  const files = await inputs();
+
+  // Each part runs in its own worker, loaded by the generic host. Nothing in
+  // this page knows what an SSD1306 is but the layout of its picture.
+  const attached = new Set();
+  const parts = {};
+  for (const name of ["oled", "button"]) {
+    const worker = new Worker("./part-worker.js", { type: "module" });
+    const chan = new MessageChannel();
+    worker.onmessage = (ev) => {
+      const m = ev.data;
+      if (m.type === "loaded") put(`${name} loaded: ${m.name}`, "dim");
+      else if (m.type === "ready") {
+        put(`${name} attached to ${m.chip}`, "ok");
+        attached.add(name);
+      } else if (m.type === "rendered" && m.bytes) draw(m.bytes);
+      else if (m.type === "error") fail(`${name}: ${m.text}`);
+    };
+    parts[name] = { worker, chan };
+  }
+
+  const emu = new WasmEmulator("esp32c3");
+  emu.load_default_rom();
+  emu.load_firmware(new Uint8Array(files.fw));
+
+  // With the workers, so a part that never answers is stopped, not left spinning.
+  const pump = new CosimPump(emu, {
+    oled: { port: parts.oled.chan.port1, worker: parts.oled.worker },
+    button: { port: parts.button.chan.port1, worker: parts.button.worker },
+  });
+  // Where the board puts them, as examples/boards/oled/board.json does.
+  parts.oled.worker.postMessage(
+    { type: "start", port: parts.oled.chan.port2, module: files.oled, config: { pins: { SCL: 6, SDA: 5 } } },
+    [parts.oled.chan.port2, files.oled],
+  );
+  parts.button.worker.postMessage(
+    { type: "start", port: parts.button.chan.port2, module: files.button, config: { pins: { A: 9 } } },
+    [parts.button.chan.port2, files.button],
+  );
+
+  // Both parts attach before the firmware runs: it addresses the screen in
+  // its first milliseconds, and a transfer nobody claims is answered as an
+  // empty bus.
+  if (!(await pump.pumpUntil(() => attached.size === 2, 8000))) {
+    fail("the parts did not both attach within 8 s");
+  } else {
+    state.ready = true;
+    pressBtn.disabled = false;
+    statusEl.textContent = "running";
+    put("emulator + parts attached, running firmware", "dim");
+  }
+
+  let down = false;
+  pressBtn.onclick = () => {
+    down = !down;
+    parts.button.worker.postMessage({ type: "input", kind: down ? "press" : "release" });
+    pressBtn.textContent = down ? "Release" : "Press";
+  };
+
+  // The screen does not know when somebody is looking, so the page asks. A
+  // still screen answers with nothing, and the canvas keeps what it drew.
+  setInterval(() => parts.oled.worker.postMessage({ type: "render" }), 100);
+
+  let tail = "";
+  pump.start((out) => {
+    state.uart += out;
+    const lines = (tail + out).split("\n");
+    tail = lines.pop();
+    for (const raw of lines) {
+      const line = raw.trimEnd();
+      if (!line) continue;
+      state.lines.push(line);
+      put(line, /^(OLED|BUTTON):/.test(line) ? "ok" : "");
+    }
+  }, (e) => fail(String(e && e.message || e)));
+} catch (e) {
+  fail(String(e && e.message || e));
+}
+</script>

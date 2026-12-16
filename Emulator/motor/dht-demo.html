@@ -1,0 +1,176 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Virtual DHT22 sensor — esp-emu</title>
+<style>
+  :root { color-scheme: dark; }
+  body { font: 14px ui-monospace, Menlo, monospace; margin: 0; padding: 24px;
+         background: #12121a; color: #e6e4de; }
+  h1 { font-size: 16px; margin: 0 0 4px; }
+  .sub { color: #8d8a96; margin: 0 0 18px; max-width: 62ch; line-height: 1.5; }
+  .row { display: flex; gap: 10px; align-items: center; margin-bottom: 14px; flex-wrap: wrap; }
+  button { font: inherit; background: #24232c; color: inherit; border: 1px solid #3a3844;
+           border-radius: 4px; padding: 8px 16px; cursor: pointer; }
+  button:hover:not(:disabled) { background: #2f2e39; }
+  button:disabled { opacity: .45; cursor: default; }
+  input[type=number] { font: inherit; width: 8ch; background: #1b1a22; color: inherit;
+                       border: 1px solid #3a3844; border-radius: 4px; padding: 6px 8px; }
+  #reading { display: inline-block; min-width: 34ch; }
+  #log { background: #0d0d13; border: 1px solid #2a2932; border-radius: 5px;
+         padding: 12px; height: 46vh; overflow: auto; white-space: pre-wrap; font-size: 12.5px; }
+  .ok { color: #6fd08c; } .warn { color: #e0b062; } .dim { color: #75727e; }
+  #pick { display: none; flex-direction: column; gap: 8px; margin-bottom: 14px; }
+  #pick label { display: flex; gap: 10px; align-items: center; }
+</style>
+
+<h1>A DHT22 sensor, read by timing one wire</h1>
+<p class="sub">Two WebAssembly modules in one tab. The emulator runs real ESP32-C3
+firmware; <code>dht22.wasm</code> — built from <code>examples/parts/dht22</code> —
+models a DHT22 temperature and humidity sensor on GPIO 5. Every half second the
+firmware pulls the line low and lets go; the sensor answers with one waveform of
+83 timed levels, and the firmware times each one with the stock GPIO driver.
+Set a temperature and a humidity and the next reads carry them.</p>
+
+<div id="pick">
+  <span class="dim">Pick the two files this page runs. The firmware is
+  <code>test_apps/dht22_read</code> built for esp32c3 (its merged flash image);
+  the part is <code>dht22.wasm</code>, built from <code>examples/parts/dht22</code>.</span>
+  <label>Firmware (.bin) <input type="file" id="fw-file" accept=".bin"></label>
+  <label>Part (.wasm) <input type="file" id="part-file" accept=".wasm"></label>
+  <div><button id="start" disabled>Start</button></div>
+</div>
+<div class="row">
+  <label>Temperature °C <input type="number" id="temperature" min="-40" max="80" step="0.1" value="23.5"></label>
+  <label>Humidity % <input type="number" id="humidity" min="0" max="99.9" step="0.1" value="45.0"></label>
+  <button id="set" disabled>Set</button>
+</div>
+<div class="row">
+  <div class="ok" id="reading">read: —</div>
+  <div class="dim" id="status">loading…</div>
+</div>
+<div id="log"></div>
+
+<script type="module">
+import init, { WasmEmulator } from "./pkg/esp_emu.js";
+import { CosimPump } from "./cosim.js";
+
+const log = document.getElementById("log");
+const put = (s, cls = "") => {
+  const d = document.createElement("div");
+  if (cls) d.className = cls;
+  d.textContent = s;
+  log.appendChild(d);
+  log.scrollTop = log.scrollHeight;
+};
+
+// Playwright reads these rather than scraping the log. `lines` holds whole
+// lines only: output arrives in pieces.
+const state = { ready: false, uart: "", lines: [], error: null };
+window.__demo = state;
+
+const statusEl = document.getElementById("status");
+const readingEl = document.getElementById("reading");
+const setBtn = document.getElementById("set");
+
+function fail(text) {
+  state.error = text;
+  statusEl.textContent = "failed";
+  put(text, "warn");
+}
+
+/** The bytes at `url`, or null when the server does not have it. */
+async function fetchBytes(url) {
+  const res = await fetch(url, { cache: "reload" });
+  return res.ok ? await res.arrayBuffer() : null;
+}
+
+/**
+ * The firmware and the part, as bytes. Served next to this page when they are
+ * there (a release's www/ and Pages carry them; in a checkout someone put them
+ * there); otherwise picked by the person.
+ */
+async function inputs() {
+  const fw = await fetchBytes("./_dht_fw.bin");
+  const part = await fetchBytes("./dht22.wasm");
+  if (fw && part) return { fw, part };
+
+  const pick = document.getElementById("pick");
+  const fwFile = document.getElementById("fw-file");
+  const partFile = document.getElementById("part-file");
+  const start = document.getElementById("start");
+  pick.style.display = "flex";
+  statusEl.textContent = "waiting for files";
+  const ready = () => { start.disabled = !(fwFile.files.length && partFile.files.length); };
+  fwFile.onchange = ready;
+  partFile.onchange = ready;
+  await new Promise((r) => { start.onclick = r; });
+  pick.style.display = "none";
+  statusEl.textContent = "loading…";
+  return { fw: await fwFile.files[0].arrayBuffer(), part: await partFile.files[0].arrayBuffer() };
+}
+
+try {
+  await init();
+  const files = await inputs();
+
+  // The part runs in its own worker, loaded by the generic host. Nothing in
+  // this page knows what a DHT22 is.
+  const worker = new Worker("./part-worker.js", { type: "module" });
+  const chan = new MessageChannel();
+
+  worker.onmessage = (ev) => {
+    const m = ev.data;
+    if (m.type === "loaded") put(`part loaded: ${m.name}`, "dim");
+    else if (m.type === "ready") {
+      put(`part attached to ${m.chip}`, "ok");
+      state.ready = true;
+      setBtn.disabled = false;
+      statusEl.textContent = "running";
+    } else if (m.type === "error") fail(`part: ${m.text}`);
+  };
+
+  const emu = new WasmEmulator("esp32c3");
+  emu.load_default_rom();
+  emu.load_firmware(new Uint8Array(files.fw));
+
+  // With the worker, so a part that never answers is stopped, not left spinning.
+  const pump = new CosimPump(emu, { port: chan.port1, worker });
+  // Where the board puts it, as examples/boards/dht/board.json does.
+  worker.postMessage(
+    { type: "start", port: chan.port2, module: files.part, config: { pins: { DATA: 5 } } },
+    [chan.port2, files.part],
+  );
+
+  // Let the part attach before the firmware runs.
+  if (!(await pump.waitForDevice(5000))) {
+    fail("no part attached within 5 s");
+  } else {
+    put("emulator + part attached, running firmware", "dim");
+  }
+
+  // The sensor's reading, as the part takes it: one interaction a value.
+  setBtn.onclick = () => {
+    const t = document.getElementById("temperature").value;
+    const rh = document.getElementById("humidity").value;
+    worker.postMessage({ type: "input", kind: `set:temperature=${t}` });
+    worker.postMessage({ type: "input", kind: `set:humidity=${rh}` });
+  };
+
+  let tail = "";
+  pump.start((out) => {
+    state.uart += out;
+    const parts = (tail + out).split("\n");
+    tail = parts.pop();
+    for (const raw of parts) {
+      const line = raw.trimEnd();
+      if (!line) continue;
+      state.lines.push(line);
+      const bad = /^DHT22: (fail|crc)/.test(line);
+      put(line, bad ? "warn" : line.startsWith("DHT22:") ? "ok" : "");
+      const m = line.match(/^DHT22: read round=\d+ mode=(\w+) rh=(\S+) t=(\S+)/);
+      if (m) readingEl.textContent = `read: ${m[3]} °C, ${m[2]} %RH (${m[1]})`;
+    }
+  }, (e) => fail(String(e && e.message || e)));
+} catch (e) {
+  fail(String(e && e.message || e));
+}
+</script>

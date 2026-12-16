@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="sv">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Ekonomisk analys · Energisimulator</title>
+    <link rel="stylesheet" href="/energi/style.css">
+    <script type="module" src="/energi/view.mjs"></script>
+</head>
+<body>
+    <main>
+        <div class="page-top">
+            <nav><a href="/">← Emulatorn</a></nav>
+            <div class="indicators" aria-label="Status för spotpriser och väder">
+                <button type="button" class="indicator" id="history-indicator" aria-haspopup="dialog">Kontrollerar historiska priser</button>
+                <button type="button" class="indicator" id="future-indicator" aria-haspopup="dialog">Kontrollerar framtida priser</button>
+                <button type="button" class="indicator" id="open-weather-history" data-state="pending" aria-haspopup="dialog">Kontrollerar väderhistorik</button>
+                <button type="button" class="indicator" id="open-weather-forecast" data-state="pending" aria-haspopup="dialog">Kontrollerar väderprognos</button>
+            </div>
+        </div>
+        <h1>Ekonomisk analys</h1>
+        <p>Nettokostnaden bygger på SE3:s spotpris vid köp och försäljning, exklusive avgifter och moms.</p>
+        <section aria-labelledby="projection-title">
+            <div class="table-tools">
+                <h2 id="projection-title">Prognos för 48 timmar · Fresta</h2>
+                <button type="button" class="profile-button" id="open-projection-info" aria-haspopup="dialog">Info om beräkningarna</button>
+                <label><input id="show-all" type="checkbox"> Visa alla kolumner i båda tabellerna</label>
+            </div>
+            <p id="projection-status" role="status"></p>
+            <p>Öppna en dag för att se kvartsvärden. Dagsraderna summerar de kvartar som ingår i prognosen.</p>
+            <div class="table-scroll" tabindex="0" role="region" aria-label="Elprognos per dag och kvart">
+                <table aria-labelledby="projection-title">
+                    <thead id="projection-head"></thead>
+                    <tbody id="projection-rows"></tbody>
+                </table>
+            </div>
+        </section>
+        <section aria-label="Kostnadstabell">
+            <h2>Historik</h2>
+            <p class="source-legend">
+                <span><span class="source-icon" data-origin="simulated" aria-hidden="true">◇</span> Sim.</span>
+                <span><span class="source-icon" data-origin="mixed" aria-hidden="true">◐</span> Delvis sim.</span>
+                <span><span class="source-icon" data-origin="recorded" aria-hidden="true">●</span> Uppmätt eller publicerat underlag</span>
+            </p>
+            <p id="meter-status" role="status">Nät · Läser mätvärden…</p>
+            <p>Husets förbrukning beräknas som köpt el minus såld el, plus sol och batteriets urladdning, minus batteriets laddning. Kostnaden utan sol och batteri använder den förbrukningen till samma kvartspris.</p>
+            <div class="table-tools">
+                <p>Öppna en månad och sedan en dag för att se alla kvartsvärden.</p>
+                <button type="button" class="profile-button" id="open-profiles" aria-haspopup="dialog">Batteriprofiler</button>
+            </div>
+            <div class="table-scroll" tabindex="0" role="region" aria-label="Kostnader per period">
+                <table aria-label="Förbrukning och nettokostnad">
+                    <thead id="head"></thead>
+                    <tbody id="rows"></tbody>
+                </table>
+            </div>
+        </section>
+        <details>
+            <summary>Simuleringsantaganden</summary>
+            <ul>
+                <li>Beräkningen av husets förbrukning använder nätmätvärden där de finns. För kvartar utan nätmätvärden kommer nätflödet från en husprofil med högre förbrukning vintertid och toppar morgon och kväll.</li>
+                <li>Solproduktionen är simulerad med högst 10 kW effekt och topp runt kl. 13. Dygnsmedel per månad är 4 kWh i januari, 10 i februari, 20 i mars, 30 i april, 45 i maj–juli, 38 i augusti, 30 i september, 15 i oktober, 5 i november och 2 i december.</li>
+                <li>Batteriet rymmer 20 kWh, börjar på 50 % och håller sig mellan 5 och 100 %. Laddnivån förs vidare mellan dygnen. Den här modellen räknar utan batteriförluster.</li>
+                <li>Vinterprofilen används november–mars och Sommarprofilen april–oktober. De aktuella reglerna visas under Batteriprofiler. Laddning begränsas till 6 kW (1,50 kWh per kvart) och urladdning till 3 kW (0,75 kWh per kvart).</li>
+                <li>Batteriets besparing är värdet av simulerad urladdning minus kostnaden för simulerad laddning, beräknat till respektive kvarts spotpris. Laddning till ett positivt spotpris ger ett minusbelopp för den kvarten.</li>
+                <li>Laddnivån på dag- och månadsrader visas vid periodens slut, tillsammans med lägsta och högsta nivå. Spotpriset på de raderna är medelpriset över periodens kvartar. Kostnaderna räknas fortfarande med varje kvarts pris.</li>
+                <li>Väderkolumnerna visar arkiverade timvärden från Open-Meteos vädermodeller. Temperatur visas som medel på dag- och månadsrader. Solinstrålningen summeras i kWh/m². Vädervärdena visas som underlag bredvid energiberäkningen.</li>
+                <li>Alla tider visas i svensk tid. Priskällor är <a href="https://www.elprisetjustnu.se/elpris-api">Elpriset just nu</a> och <a href="https://elbarometern.se/data/">Elbarometern, med spotpris från Elpriset just nu</a>. Saknade historiska kvartspriser ersätts med simulerade värden och markeras i tabellen.</li>
+            </ul>
+        </details>
+        <dialog id="projection-info" aria-labelledby="projection-info-title">
+            <header class="dialog-header">
+                <h2 id="projection-info-title">Så räknas prognosen</h2>
+                <form method="dialog"><button>Stäng</button></form>
+            </header>
+            <h3>Hushållsel, uppvärmning och kylning</h3>
+            <p>Med utetemperaturen T i °C är dygnsenergin vid konstant temperatur
+                <strong>17,28 + 6,00 × max(0, 17 − T) + 3,60 × max(0, T − 22) kWh</strong>.
+                Termerna är hushållsel, uppvärmning respektive kylning. Kvartsprognosen beräknas med timmens temperatur och summeras över perioden.</p>
+            <p>Grundlasten 0,72 kW och värmelutningen 0,25 kW per grad skattades genom att jämföra nätets nettoeffekt kl. 00–05 utan sol med arkiverad temperatur under 409 nätter. Värmens brytpunkt uppskattades till 17 °C. Batteriet kan påverka nattens nätflöde. Kylningens 0,15 kW per grad över 22 °C är ett startantagande.</p>
+            <label>Prova en dygnstemperatur i °C <input id="projection-temperature" type="number" step="any" value="0"></label>
+            <p><output id="projection-example" for="projection-temperature"></output></p>
+            <h3>Solpaneler</h3>
+            <p>Kvartens solel är <strong>0,25 × min(10, 8,8 × G / 1 000 × S)</strong> kWh.
+                G är horisontell solinstrålning i W/m². Skuggfaktorn S är 0 vid högst 9° solhöjd, 1 från 23° och ökar linjärt däremellan. Det dämpar lågt stående sol efter oktober.</p>
+            <p>Faktorn 8,8 är en grov skattning från den 80:e percentilen av 694 ljusa timmar april–augusti, med 0,8 kW tillagt för egenanvändning. Mätfilerna visar nätutbyte. Effektgränsen 10 kW kommer från den befintliga simuleringen. Skugggränserna är uppskattade.</p>
+            <p>Modellen antar snötäckta paneler efter minst 0,1 cm modellerat snöfall på en timme. Den använder de senaste 14 dagarnas väder, med markens snödjup som startindikator. Solproduktionen blir noll tills det samlats 12 gradtimmar över +1 °C sedan senaste snöfallet. Vid saknad snöstatus visas en osäker uppskattning för fria paneler. Kvartsinstrålning används där den finns, annars timmedel.</p>
+            <h3>Spotpris och batteri</h3>
+            <p>Publicerade SE3-priser har företräde. För övriga kvartar används medianpriset för samma klockslag och typ av dag, vardag eller helg, under de senaste åtta veckorna. Om färre än tre jämförbara prisvärden finns används samma klockslag oavsett dagtyp, fortfarande med minst tre värden. Kostnader använder den aktiva batteriprofilen och den senast simulerade laddnivån före prognosen.</p>
+        </dialog>
+        <dialog id="profiles-dialog" aria-labelledby="profiles-title">
+            <header class="dialog-header">
+                <h2 id="profiles-title">Batteriprofiler</h2>
+                <form method="dialog"><button>Stäng</button></form>
+            </header>
+            <p>Vinterprofilen gäller november–mars. Sommarprofilen gäller april–oktober och laddar dagtid från simulerat solöverskott. Urladdningspassen har företräde när tiderna överlappar.</p>
+            <p>Välj tider i hela kvartar inom samma dygn. Ändringar räknar om simuleringen för hela historiken.</p>
+            <form id="profiles-form">
+                <div id="profile-fields" class="profile-fields"></div>
+                <p id="profiles-status" role="status"></p>
+                <div class="table-tools">
+                    <button type="submit">Spara och räkna om</button>
+                    <button type="button" id="reset-profiles">Återställ förvalda regler</button>
+                </div>
+            </form>
+        </dialog>
+        <dialog id="history-dialog" aria-labelledby="history-title">
+            <header class="dialog-header">
+                <h2 id="history-title">Historiska SE3-priser</h2>
+                <form method="dialog"><button>Stäng</button></form>
+            </header>
+            <p id="history-status" role="status">Kontrollerar den lokala prisdatabasen…</p>
+            <p>Innevarande månad kontrolleras till och med idag.</p>
+            <button type="button" id="test-price-fetch">Testa prishämtning</button>
+            <p id="price-test-status" role="status" hidden></p>
+            <ul id="price-test-results" hidden></ul>
+            <ul id="history-months" class="history-months"></ul>
+        </dialog>
+        <dialog id="future-dialog" aria-labelledby="future-title">
+            <header class="dialog-header">
+                <h2 id="future-title">Kommande SE3-priser</h2>
+                <form method="dialog"><button>Stäng</button></form>
+            </header>
+            <p id="future-status" role="status">Kontrollerar publicerade priser…</p>
+            <div class="table-tools">
+                <label>Period <select id="future-hours"><option value="24">24 timmar</option><option value="48" selected>48 timmar</option></select></label>
+                <button type="button" id="refresh-future">Testa framtida prishämtning</button>
+            </div>
+            <p id="future-test-status" role="status" hidden></p>
+            <ul id="future-test-results" hidden></ul>
+            <svg id="future-graph" class="future-graph" viewBox="0 0 640 220" role="img" aria-label="Kommande spotpris i kronor per kilowattimme"></svg>
+            <div class="table-scroll future-table" tabindex="0" role="region" aria-label="Kommande kvartspriser">
+                <table>
+                    <thead><tr><th scope="col">Starttid</th><th scope="col">Spotpris (kr/kWh)</th></tr></thead>
+                    <tbody id="future-rows"></tbody>
+                </table>
+            </div>
+        </dialog>
+        <dialog id="weather-dialog" aria-labelledby="weather-title">
+            <header class="dialog-header">
+                <h2 id="weather-title">Väder och sol</h2>
+                <form method="dialog"><button>Stäng</button></form>
+            </header>
+            <p>Fresta, Upplands Väsby</p>
+            <div class="table-tools">
+                <button type="button" id="refresh-weather">Uppdatera väder</button>
+            </div>
+            <section id="weather-history-panel" hidden>
+                <p id="weather-history-status" role="status"></p>
+                <p>Välj <strong>Visa alla kolumner</strong> i kostnadstabellen för att se historisk temperatur och solinstrålning.</p>
+            </section>
+            <section id="weather-forecast-panel" hidden>
+                <p id="weather-forecast-status" role="status"></p>
+                <div class="table-scroll future-table" tabindex="0" role="region" aria-label="Väderprognos per timme">
+                    <table>
+                        <thead><tr><th scope="col">Timme</th><th scope="col">Temperatur</th><th scope="col">Solinstrålning</th></tr></thead>
+                        <tbody id="weather-forecast"></tbody>
+                    </table>
+                </div>
+                <p>Prognosen börjar vid innevarande timmes start. Solinstrålningen är timmedelvärdet på en horisontell yta.</p>
+            </section>
+            <p>Källa <a href="https://open-meteo.com/">Open-Meteo</a>.</p>
+        </dialog>
+        <noscript>Aktivera JavaScript för att använda energisimulatorn.</noscript>
+    </main>
+</body>
+</html>

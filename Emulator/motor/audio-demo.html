@@ -1,0 +1,352 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Virtual microphone and amplifier — esp-emu</title>
+<style>
+  :root { color-scheme: dark; }
+  body { font: 14px ui-monospace, Menlo, monospace; margin: 0; padding: 24px;
+         background: #12121a; color: #e6e4de; }
+  h1 { font-size: 16px; margin: 0 0 4px; }
+  .sub { color: #8d8a96; margin: 0 0 18px; max-width: 62ch; line-height: 1.5; }
+  .row { display: flex; gap: 10px; align-items: center; margin-bottom: 14px; flex-wrap: wrap; }
+  button { font: inherit; background: #24232c; color: inherit; border: 1px solid #3a3844;
+           border-radius: 4px; padding: 8px 16px; cursor: pointer; }
+  button:hover:not(:disabled) { background: #2f2e39; }
+  button:disabled { opacity: .45; cursor: default; }
+  #log { background: #0d0d13; border: 1px solid #2a2932; border-radius: 5px;
+         padding: 12px; height: 40vh; overflow: auto; white-space: pre-wrap; font-size: 12.5px; }
+  .ok { color: #6fd08c; } .warn { color: #e0b062; } .dim { color: #75727e; }
+  .reading { display: inline-block; min-width: 34ch; }
+  #pick { display: none; flex-direction: column; gap: 8px; margin-bottom: 14px; }
+  #pick label { display: flex; gap: 10px; align-items: center; }
+</style>
+
+<h1>A microphone, an amplifier, a chip, and nothing else</h1>
+<p class="sub">Three WebAssembly modules in one tab. The emulator runs real ESP32-C3
+firmware that reads an INMP441 microphone and plays what it hears to a MAX98357A
+amplifier, with the stock <code>i2s_std</code> driver on I2S0.
+<code>inmp441.wasm</code> drives the chip's data input on GPIO 7 and
+<code>max98357a.wasm</code> listens on its data output on GPIO 6, both built from
+<code>examples/parts</code>. The microphone hears a tone; change it, and the
+firmware and the amplifier follow. <b>Listen</b> plays what reaches the
+amplifier's speaker; <b>Use my microphone</b> makes the microphone part hear
+yours instead of its tone, and <b>Tone</b> goes back.</p>
+
+<div id="pick">
+  <span class="dim">Pick the three files this page runs. The firmware is
+  <code>test_apps/i2s_echo</code> built for esp32c3 (its merged flash image). The
+  parts are <code>inmp441.wasm</code> and <code>max98357a.wasm</code>, built from
+  <code>examples/parts/inmp441</code> and <code>examples/parts/max98357a</code>.</span>
+  <label>Firmware (.bin) <input type="file" id="fw-file" accept=".bin"></label>
+  <label>Microphone (.wasm) <input type="file" id="mic-file" accept=".wasm"></label>
+  <label>Amplifier (.wasm) <input type="file" id="amp-file" accept=".wasm"></label>
+  <div><button id="start" disabled>Start</button></div>
+</div>
+<div class="row">
+  <span class="dim">microphone</span>
+  <button data-input="higher" disabled>Higher</button>
+  <button data-input="lower" disabled>Lower</button>
+  <button data-input="louder" disabled>Louder</button>
+  <button data-input="quieter" disabled>Quieter</button>
+  <button id="mic" disabled>Use my microphone</button>
+  <button data-input="tone" disabled>Tone</button>
+  <span class="dim" id="status">loading…</span>
+</div>
+<div class="row">
+  <span class="dim">firmware hears</span>
+  <span class="reading dim" id="heard">nothing yet</span>
+</div>
+<div class="row">
+  <span class="dim">amplifier plays</span>
+  <span class="reading dim" id="played">nothing yet</span>
+  <button id="listen" disabled>Listen</button>
+</div>
+<div id="log"></div>
+
+<script type="module">
+import init, { WasmEmulator } from "./pkg/esp_emu.js";
+import { CosimPump } from "./cosim.js";
+
+const log = document.getElementById("log");
+const put = (s, cls = "") => {
+  const d = document.createElement("div");
+  if (cls) d.className = cls;
+  d.textContent = s;
+  log.appendChild(d);
+  log.scrollTop = log.scrollHeight;
+};
+
+// Playwright reads these rather than scraping the log, so a test asserts on
+// what happened rather than on how it was worded.
+const state = {
+  ready: false, uart: "", reports: [], amp: null, events: [], error: null,
+  // The parts' sound: the rates they give, and what the page pulled from the
+  // amplifier (its last ten seconds), whether or not it reached a speaker.
+  rates: { amp: 0, mic: 0 }, played: [],
+};
+window.__demo = state;
+
+const inputBtns = [...document.querySelectorAll("button[data-input]")];
+const statusEl = document.getElementById("status");
+const heardEl = document.getElementById("heard");
+const playedEl = document.getElementById("played");
+
+function fail(text) {
+  state.error = text;
+  statusEl.textContent = "failed";
+  put(text, "warn");
+}
+
+/** The bytes at `url`, or null when the server does not have it. */
+async function fetchBytes(url) {
+  const res = await fetch(url, { cache: "reload" });
+  return res.ok ? await res.arrayBuffer() : null;
+}
+
+/**
+ * The firmware and the two parts, as bytes. Served next to this page when they
+ * are there (a release's www/ and Pages carry them; in a checkout someone put
+ * them there). Otherwise picked by the person.
+ */
+async function inputs() {
+  const fw = await fetchBytes("./_audio_fw.bin");
+  const mic = await fetchBytes("./inmp441.wasm");
+  const amp = await fetchBytes("./max98357a.wasm");
+  if (fw && mic && amp) return { fw, mic, amp };
+
+  const pick = document.getElementById("pick");
+  const files = ["fw-file", "mic-file", "amp-file"].map((id) => document.getElementById(id));
+  const start = document.getElementById("start");
+  pick.style.display = "flex";
+  statusEl.textContent = "waiting for files";
+  const ready = () => { start.disabled = !files.every((f) => f.files.length); };
+  for (const f of files) f.onchange = ready;
+  await new Promise((r) => { start.onclick = r; });
+  pick.style.display = "none";
+  statusEl.textContent = "loading…";
+  const [fwB, micB, ampB] = await Promise.all(files.map((f) => f.files[0].arrayBuffer()));
+  return { fw: fwB, mic: micB, amp: ampB };
+}
+
+try {
+  await init();
+  const files = await inputs();
+
+  // Each part runs in its own worker, loaded by the generic host. Nothing in
+  // this page knows what a microphone is.
+  const attached = new Set();
+  const parts = {};
+  for (const name of ["mic", "amp"]) {
+    const worker = new Worker("./part-worker.js", { type: "module" });
+    const chan = new MessageChannel();
+    worker.onmessage = (ev) => {
+      const m = ev.data;
+      if (m.type === "loaded") put(`${name} loaded: ${m.name}`, "dim");
+      else if (m.type === "ready") {
+        put(`${name} attached to ${m.chip}`, "ok");
+        attached.add(name);
+      } else if (m.type === "state" && name === "amp" && m.values) {
+        state.amp = {
+          playing: m.values.playing === "true",
+          hz: Number(m.values["frequency-hz"]),
+          level: Number(m.values["level-dbfs"]),
+          channel: m.values.channel,
+        };
+        playedEl.textContent = state.amp.playing
+          ? `${state.amp.hz} Hz at ${state.amp.level} dBFS (${state.amp.channel})`
+          : `silence (${state.amp.channel})`;
+        playedEl.className = state.amp.playing ? "reading ok" : "reading dim";
+      } else if (m.type === "audio_rate") {
+        state.rates[name] = name === "amp" ? m.sounds : m.hears;
+      } else if (m.type === "audio" && name === "amp") {
+        heard(m.bytes);
+      } else if (m.type === "error") fail(`${name}: ${m.text}`);
+    };
+    parts[name] = { worker, chan };
+  }
+
+  const emu = new WasmEmulator("esp32c3");
+  emu.load_default_rom();
+  emu.load_firmware(new Uint8Array(files.fw));
+
+  // With the workers, so a part that never answers is stopped, not left spinning.
+  const pump = new CosimPump(emu, {
+    mic: { port: parts.mic.chan.port1, worker: parts.mic.worker },
+    amp: { port: parts.amp.chan.port1, worker: parts.amp.worker },
+  });
+  // The pads the board wires them to, as examples/boards/audio does: the
+  // microphone's SD to the chip's data input on GPIO 7, the amplifier's DIN to
+  // its data output on GPIO 6. The emulator finds the I2S unit from the
+  // firmware's own pin setup.
+  parts.mic.worker.postMessage(
+    { type: "start", port: parts.mic.chan.port2, module: files.mic, config: { pins: { SD: 7 } } },
+    [parts.mic.chan.port2, files.mic],
+  );
+  parts.amp.worker.postMessage(
+    { type: "start", port: parts.amp.chan.port2, module: files.amp, config: { pins: { DIN: 6 } } },
+    [parts.amp.chan.port2, files.amp],
+  );
+
+  // Both parts claim their pads before the firmware starts its I2S unit.
+  if (!(await pump.pumpUntil(() => attached.size === 2, 8000))) {
+    fail("the parts did not both attach within 8 s");
+  } else {
+    state.ready = true;
+    for (const b of inputBtns) b.disabled = false;
+    statusEl.textContent = "running";
+    put("emulator + parts attached, running firmware", "dim");
+  }
+
+  // An input changes what the microphone hears. The firmware reports it once a
+  // second of emulated time, and the amplifier shows what it plays.
+  for (const b of inputBtns) {
+    b.onclick = () => {
+      parts.mic.worker.postMessage({ type: "input", kind: b.dataset.input });
+      state.events.push(b.dataset.input);
+    };
+  }
+  setInterval(() => parts.amp.worker.postMessage({ type: "state" }), 250);
+
+  // --- what reaches the amplifier's speaker -------------------------------
+  // Pulled once a batch while somebody listens, one pull in flight; played
+  // at the amplifier's own rate, 100 ms ahead, and dropped past 250 ms ahead,
+  // so a late page stays current rather than falling behind.
+  let ctx = null;
+  let listening = false;
+  let pulling = false;
+  let playAt = 0;
+  const audioContext = () => (ctx ??= new AudioContext());
+  function pull() {
+    if (!listening || pulling) return;
+    pulling = true;
+    parts.amp.worker.postMessage({ type: "audio_out" });
+  }
+  function heard(bytes) {
+    pulling = false;
+    if (!bytes.length) return;
+    const samples = new Int16Array(bytes.buffer, bytes.byteOffset, bytes.length >> 1);
+    state.played.push(...samples);
+    const keep = 10 * (state.rates.amp || 16000);
+    if (state.played.length > keep) state.played.splice(0, state.played.length - keep);
+    if (ctx && state.rates.amp) {
+      const buf = ctx.createBuffer(1, samples.length, state.rates.amp);
+      const ch = buf.getChannelData(0);
+      for (let i = 0; i < samples.length; i++) ch[i] = samples[i] / 32768;
+      const now = ctx.currentTime;
+      if (playAt < now + 0.02) playAt = now + 0.1;
+      if (playAt <= now + 0.25) {
+        const src = ctx.createBufferSource();
+        src.buffer = buf;
+        src.connect(ctx.destination);
+        src.start(playAt);
+        playAt += buf.duration;
+      }
+    }
+    pull(); // it may hold more
+  }
+  const listenBtn = document.getElementById("listen");
+  listenBtn.onclick = async () => {
+    listening = !listening;
+    listenBtn.textContent = listening ? "Stop listening" : "Listen";
+    if (listening) await audioContext().resume();
+    pull();
+  };
+
+  // --- what the microphone part hears --------------------------------------
+  // The page's microphone, or a tone the page makes, at the microphone part's
+  // rate in 20 ms blocks, as a microphone delivers them.
+  let micOn = null;
+  function feed(pcm) {
+    if (!pcm.length) return;
+    parts.mic.worker.postMessage({ type: "audio_in", buf: pcm.buffer }, [pcm.buffer]);
+  }
+  // The part's own interaction: hear what it is fed, after "tone" held it.
+  const toFeed = () => parts.mic.worker.postMessage({ type: "input", kind: "feed" });
+  // Linear interpolation from the page's rate to the part's, as 16-bit.
+  function resample(x, from, to) {
+    const n = Math.floor(x.length * to / from);
+    const out = new Int16Array(n);
+    for (let i = 0; i < n; i++) {
+      const t = i * from / to, k = Math.floor(t), a = x[k] ?? 0, b = x[k + 1] ?? a;
+      out[i] = Math.max(-32768, Math.min(32767, Math.round((a + (b - a) * (t - k)) * 32767)));
+    }
+    return out;
+  }
+  const TAP = `registerProcessor("tap", class extends AudioWorkletProcessor {
+    process(inputs) { if (inputs[0][0]) this.port.postMessage(inputs[0][0].slice(0)); return true; }
+  });`;
+  let tapLoaded = null;
+  async function useMicrophone() {
+    micOn?.();
+    micOn = null;
+    const ac = audioContext();
+    await ac.resume();
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    await (tapLoaded ??= ac.audioWorklet.addModule(URL.createObjectURL(new Blob([TAP], { type: "text/javascript" }))));
+    const source = ac.createMediaStreamSource(stream);
+    const tap = new AudioWorkletNode(ac, "tap");
+    const mute = ac.createGain();
+    mute.gain.value = 0;
+    let block = [];
+    tap.port.onmessage = (e) => {
+      block.push(...e.data);
+      if (block.length < ac.sampleRate / 50 || !state.rates.mic) return;
+      feed(resample(block, ac.sampleRate, state.rates.mic));
+      block = [];
+    };
+    source.connect(tap).connect(mute).connect(ac.destination);
+    toFeed();
+    micOn = () => { stream.getTracks().forEach((t) => t.stop()); source.disconnect(); tap.disconnect(); };
+  }
+  // A tone the page makes in place of a microphone, for a page with none and
+  // for tests: `hz` at `dbfs`, in 20 ms blocks at the part's rate.
+  state.feedTone = (hz, dbfs) => {
+    micOn?.();
+    let phase = 0;
+    const peak = 32767 * 10 ** (dbfs / 20);
+    toFeed();
+    const timer = setInterval(() => {
+      const rate = state.rates.mic;
+      if (!rate) return;
+      const pcm = new Int16Array(rate / 50);
+      for (let i = 0; i < pcm.length; i++) {
+        pcm[i] = Math.round(peak * Math.sin(phase));
+        phase += 2 * Math.PI * hz / rate;
+      }
+      feed(pcm);
+    }, 20);
+    micOn = () => clearInterval(timer);
+  };
+  const micBtn = document.getElementById("mic");
+  micBtn.onclick = async () => {
+    try {
+      await useMicrophone();
+      put("the microphone part hears your microphone", "ok");
+    } catch (e) {
+      put(`no microphone: ${e && e.message || e}`, "warn");
+    }
+  };
+  // "Tone" is the part's own interaction; the page stops feeding it too.
+  document.querySelector('button[data-input="tone"]').addEventListener("click", () => {
+    micOn?.();
+    micOn = null;
+  });
+  for (const b of [listenBtn, micBtn]) b.disabled = !state.ready;
+
+  pump.start((out) => {
+    state.uart += out;
+    for (const line of out.split("\n")) {
+      if (!line.trim()) continue;
+      const m = line.match(/I2S_ECHO: tone=(\d+) Hz peak=(-?\d+) dBFS silent=(\d+) ms/);
+      if (m) {
+        const report = { hz: Number(m[1]), peak: Number(m[2]), silent: Number(m[3]) };
+        state.reports.push(report);
+        heardEl.textContent = `${report.hz} Hz at ${report.peak} dBFS, ${report.silent} ms silent`;
+        heardEl.className = "reading ok";
+      }
+      put(line, /I2S_ECHO:/.test(line) ? "ok" : "");
+    }
+  }, (e) => fail(String(e && e.message || e)), { onBatch: pull });
+} catch (e) {
+  fail(String(e && e.message || e));
+}
+</script>
