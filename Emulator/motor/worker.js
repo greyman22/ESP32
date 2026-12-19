@@ -66,12 +66,17 @@ async function requestDashboardData(id, flow, resource) {
     const solar = resource.startsWith('solar-');
     const news = resource === 'news';
     const p1 = resource === 'p1';
-    const spot = resource === 'spot-prices';
+    const spot = resource === 'spot-prices' || resource === 'spot-prices-tomorrow';
     const gridEnergy = resource === 'grid-energy' || resource === 'grid-energy-v2';
     const energy = resource === 'battery' || gridEnergy;
-    const label = {quote:'BTC-kurs', trend:'BTC 24 h', history:'BTC-historik', news:'Nyheter', p1:'P1', 'spot-prices':'Elpris'}[resource] || 'Solenergi';
+    const label = spot ? 'Elpris' :
+        {quote:'BTC-kurs', trend:'BTC 24 h', history:'BTC-historik', news:'Nyheter', p1:'P1'}[resource] || 'Solenergi';
     let message = `${label}: Webbläsaren kunde inte nå emulatorns databrygga.`;
-    const day = spot ? new Intl.DateTimeFormat('sv-SE', {timeZone:'Europe/Stockholm'}).format(new Date()) : '';
+    let day = spot ? new Intl.DateTimeFormat('sv-SE', {timeZone:'Europe/Stockholm'}).format(new Date()) : '';
+    if (resource === 'spot-prices-tomorrow') {
+        const [year, month, date] = day.split('-').map(Number);
+        day = new Date(Date.UTC(year, month - 1, date + 1)).toISOString().slice(0, 10);
+    }
     const path = spot ? `/api/energy/prices?from=${day}&to=${day}`
         : energy ? `/${gridEnergy ? 'grid-energy' : resource}/live` : p1 ? '/p1/live' : news ? '/news/live' : solar ? `/solar/${resource.slice(6)}/live`
         : resource === 'quote' ? '/bitcoin/live' : `/bitcoin/${resource}/live`;
@@ -81,6 +86,11 @@ async function requestDashboardData(id, flow, resource) {
         const reply = await fetch(path, {headers, signal: flow.controller.signal});
         if (reply.ok) {
             body = await reply.text();
+            if (spot) {
+                const prices = JSON.parse(body);
+                prices.now = Math.floor(Date.now() / 1000);
+                body = JSON.stringify(prices);
+            }
             status = '200 OK';
             if (spot) message = 'Kvartspriser mottagna.';
             else if (p1) message = 'P1: mätvärden mottagna.';
@@ -168,7 +178,7 @@ function drainBrowserNetwork() {
                 } else if (flow.port === 8080) {
                     const request = new TextDecoder().decode(flow.request.subarray(0, flow.received));
                     if (request.includes('\r\n\r\n')) {
-                        const resource = /^GET \/(quote|trend|history|solar-today|solar-history|news|p1|battery|grid-energy(?:-v2)?|spot-prices) HTTP\/1\.[01]\r\n/.exec(request)?.[1];
+                        const resource = /^GET \/(quote|trend|history|solar-today|solar-history|news|p1|battery|grid-energy(?:-v2)?|spot-prices(?:-tomorrow)?) HTTP\/1\.[01]\r\n/.exec(request)?.[1];
                         if (resource) {
                             flow.complete = true;
                             requestDashboardData(id, flow, resource);

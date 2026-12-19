@@ -11,6 +11,7 @@ namespace EnergyHistory {
 
 constexpr int QUARTERS = 100;
 constexpr int DAYS = 10;
+constexpr int OVERVIEW_PAST_DAYS = 3;
 constexpr int QUARTER_SECONDS = 900;
 constexpr time_t VALID_CLOCK = 1577836800;
 
@@ -27,12 +28,23 @@ struct Day {
   Bin bins[QUARTERS];
 };
 
+struct Money {
+  double cost = 0;
+  double income = 0;
+  bool hasCost = false;
+  bool hasIncome = false;
+  bool partial = false;
+};
+
 struct View {
   Day today;
   Bin days[DAYS];
   double watts = NAN;
   bool simulated = false;
   bool estimated = false;
+  double batterySoc = NAN;
+  double batteryStoredKwh = NAN;
+  Money pastMoney[OVERVIEW_PAST_DAYS];
 };
 
 inline void clear(View& view) {
@@ -43,6 +55,8 @@ inline void clear(View& view) {
   view.watts = NAN;
   view.simulated = false;
   view.estimated = false;
+  view.batterySoc = view.batteryStoredKwh = NAN;
+  for (auto& amount : view.pastMoney) amount = {};
 }
 
 inline uint32_t midnight(time_t now) {
@@ -100,7 +114,15 @@ class Recorder {
     return source != nullptr;
   }
 
-  void snapshot(bool persist, View& view) {
+  time_t lastSample() {
+    if (!lock) return 0;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    const auto stamp = previousTime;
+    xSemaphoreGive(lock);
+    return stamp;
+  }
+
+  void snapshot(bool persist, View& view, uint32_t liveAgeMs = 45000) {
     clear(view);
     if (!lock) return;
     xSemaphoreTake(lock, portMAX_DELAY);
@@ -119,7 +141,7 @@ class Recorder {
         if (current.start && dayNumber(current.start) == number) view.days[i] = total(current);
       }
       view.days[DAYS - 1] = total(view.today);
-      if (previousTime && millis() - lastReading < 45000) view.watts = currentWatts;
+      if (previousTime && millis() - lastReading < liveAgeMs) view.watts = currentWatts;
     }
     xSemaphoreGive(lock);
   }
@@ -137,28 +159,41 @@ class Recorder {
     // Attribute the previous sample's power to the time until the next sample.
     const double firstDelta = fromPower ? max(0.0, currentWatts) * elapsed / 3600 : firstWh - previousFirst;
     const double secondDelta = fromPower ? max(0.0, -currentWatts) * elapsed / 3600 : secondWh - previousSecond;
-    const bool continuous = previousTime && elapsed <= 45 && firstDelta >= 0 && secondDelta >= 0;
-    time_t cursor = continuous ? previousTime : now;
-    open(midnight(cursor), persist);
+    // Cumulative counters still measure the energy during a gap. Power-only samples do not.
+    const bool canRecover = previousTime && (!fromPower || elapsed <= 45);
+    const bool firstMeasured = canRecover && isfinite(firstDelta) && firstDelta >= 0;
+    const bool secondMeasured = canRecover && isfinite(secondDelta) && secondDelta >= 0;
+    time_t cursor = (firstMeasured || secondMeasured) ? previousTime : now;
+    const bool hadDay = current.start != 0;
+    if (!hadDay && persist) load(start);
+    const auto savedDay = current.start;
+    open(midnight(cursor), false);
+    bool closedQuarter = false;
     while (cursor < now) {
       const unsigned index = (cursor - current.start) / QUARTER_SECONDS;
       const time_t boundary = current.start + (index + 1) * QUARTER_SECONDS;
       const time_t end = min(now, boundary);
       const auto seconds = end - cursor;
       auto& bin = current.bins[index];
-      bin.first += firstDelta * seconds / elapsed;
-      bin.second += secondDelta * seconds / elapsed;
-      bin.seconds += seconds;
-      bin.secondSeconds += seconds;
+      const double share = double(seconds) / elapsed;
+      if (firstMeasured) {
+        bin.first += firstDelta * share;
+        bin.seconds += seconds;
+      }
+      if (secondMeasured) {
+        bin.second += secondDelta * share;
+        bin.secondSeconds += seconds;
+      }
       cursor = end;
-      if (end == boundary) save(persist, false);
-      if (index + 1 == current.count && end == boundary) open(start, persist);
+      closedQuarter |= end == boundary;
+      if (index + 1 == current.count && end == boundary) open(midnight(cursor), false);
     }
     previousTime = now;
     previousFirst = firstWh;
     previousSecond = secondWh;
     currentWatts = watts;
     lastReading = millis();
+    if (!hadDay || closedQuarter || current.start != savedDay) save(persist, current.start != savedDay);
     xSemaphoreGive(lock);
   }
 
@@ -258,6 +293,8 @@ inline String json(const View& view, bool separateCoverage) {
   body += ",\"simulated\":";
   body += view.simulated ? "true" : "false";
   if (view.estimated) body += ",\"estimated\":true";
+  if (isfinite(view.batterySoc)) body += ",\"battery_soc\":" + String(view.batterySoc, 1);
+  if (isfinite(view.batteryStoredKwh)) body += ",\"battery_stored_kwh\":" + String(view.batteryStoredKwh, 3);
   body += ",\"quarters\":[";
   for (int i = 0; i < view.today.count; ++i) {
     if (i) body += ',';
@@ -268,7 +305,23 @@ inline String json(const View& view, bool separateCoverage) {
     if (i) body += ',';
     writeBin(body, view.days[i], separateCoverage);
   }
-  body += "]}";
+  body += ']';
+  bool hasHistory = false;
+  for (const auto& amount : view.pastMoney) hasHistory |= amount.hasCost || amount.hasIncome;
+  if (hasHistory) {
+    body += R"JSON(,"past_money":[)JSON";
+    for (int i = 0; i < OVERVIEW_PAST_DAYS; ++i) {
+      if (i) body += ',';
+      const auto& amount = view.pastMoney[i];
+      body += '[';
+      body += amount.hasCost ? String(amount.cost, 4) : "null";
+      body += ',';
+      body += amount.hasIncome ? String(amount.income, 4) : "null";
+      body += amount.partial ? ",true]" : ",false]";
+    }
+    body += ']';
+  }
+  body += '}';
   return body;
 }
 
@@ -309,8 +362,28 @@ inline bool parse(const char* body, View& view, bool legacySecondMeasured) {
     view.watts = cJSON_IsNumber(watts) && isfinite(watts->valuedouble) ? watts->valuedouble : NAN;
     view.simulated = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "simulated"));
     view.estimated = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "estimated"));
+    const auto* soc = cJSON_GetObjectItemCaseSensitive(root, "battery_soc");
+    const auto* stored = cJSON_GetObjectItemCaseSensitive(root, "battery_stored_kwh");
+    if (cJSON_IsNumber(soc) && soc->valuedouble >= 0 && soc->valuedouble <= 100) view.batterySoc = soc->valuedouble;
+    if (cJSON_IsNumber(stored) && isfinite(stored->valuedouble) && stored->valuedouble >= 0)
+      view.batteryStoredKwh = stored->valuedouble;
     valid = readBins(quarters, view.today.bins, count, legacySecondMeasured) &&
         readBins(cJSON_GetObjectItemCaseSensitive(root, "days"), view.days, DAYS, legacySecondMeasured);
+    const auto* pastMoney = cJSON_GetObjectItemCaseSensitive(root, "past_money");
+    if (cJSON_IsArray(pastMoney) && cJSON_GetArraySize(pastMoney) == OVERVIEW_PAST_DAYS) {
+      for (int i = 0; i < OVERVIEW_PAST_DAYS; ++i) {
+        const auto* item = cJSON_GetArrayItem(pastMoney, i);
+        if (!cJSON_IsArray(item) || cJSON_GetArraySize(item) != 3) continue;
+        const auto* cost = cJSON_GetArrayItem(item, 0);
+        const auto* income = cJSON_GetArrayItem(item, 1);
+        auto& amount = view.pastMoney[i];
+        amount.hasCost = cJSON_IsNumber(cost) && isfinite(cost->valuedouble);
+        amount.hasIncome = cJSON_IsNumber(income) && isfinite(income->valuedouble);
+        if (amount.hasCost) amount.cost = cost->valuedouble;
+        if (amount.hasIncome) amount.income = income->valuedouble;
+        amount.partial = cJSON_IsTrue(cJSON_GetArrayItem(item, 2));
+      }
+    }
   }
   cJSON_Delete(root);
   return valid;

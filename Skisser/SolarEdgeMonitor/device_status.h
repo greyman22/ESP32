@@ -207,6 +207,7 @@ inline void bitcoinTask(void* context) {
       News::poll(client, emulated);
     }
     SpotPrices::poll(client, emulated);
+    SpotPrices::pollTomorrow(client, emulated);
     vTaskDelay(pdMS_TO_TICKS(BTC_INTERVAL_MS));
   }
 }

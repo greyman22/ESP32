@@ -12,6 +12,7 @@
 namespace P1Meter {
 
 constexpr uint32_t POLL_MS = 15000;
+constexpr uint32_t FRESH_MS = 60000;
 constexpr char LIVE_URL[] = "http://192.168.1.249/api/v1/data";
 constexpr char EMULATOR_URL[] = "http://192.0.2.10:8080/p1";
 
@@ -31,6 +32,44 @@ struct Reading {
 static Reading latest;
 static SemaphoreHandle_t lock = nullptr;
 static EnergyHistory::Recorder history;
+static CarCharging::Detector charging;
+constexpr unsigned POWER_TRACE_SAMPLES = 60 * 60 * 1000 / POLL_MS;
+constexpr int32_t MISSING_POWER = INT32_MIN;
+
+struct PowerSample {
+  uint32_t timestamp;
+  int32_t watts[4];  // Total, L1, L2, L3.
+};
+
+static PowerSample powerTrace[POWER_TRACE_SAMPLES];
+static unsigned traceNext = 0, traceCount = 0;
+
+inline int32_t traceWatts(double watts) {
+  return isfinite(watts) && fabs(watts) < 1e6 ? lround(watts) : MISSING_POWER;
+}
+
+// Called while the P1 task owns the lock.
+inline void recordPowerSample(const Reading& reading) {
+  if (!reading.timestamp) return;
+  powerTrace[traceNext] = {uint32_t(reading.timestamp), {traceWatts(reading.watts),
+      traceWatts(reading.load.phase[0]), traceWatts(reading.load.phase[1]), traceWatts(reading.load.phase[2])}};
+  traceNext = (traceNext + 1) % POWER_TRACE_SAMPLES;
+  if (traceCount < POWER_TRACE_SAMPLES) ++traceCount;
+}
+
+inline unsigned copyPowerTrace(PowerSample (&result)[POWER_TRACE_SAMPLES]) {
+  if (!lock) return 0;
+  const auto now = time(nullptr);
+  xSemaphoreTake(lock, portMAX_DELAY);
+  const unsigned first = (traceNext + POWER_TRACE_SAMPLES - traceCount) % POWER_TRACE_SAMPLES;
+  unsigned count = 0;
+  for (unsigned i = 0; i < traceCount; ++i) {
+    const auto& sample = powerTrace[(first + i) % POWER_TRACE_SAMPLES];
+    if (sample.timestamp <= now && now - sample.timestamp <= 3600) result[count++] = sample;
+  }
+  xSemaphoreGive(lock);
+  return count;
+}
 
 class Body : public Stream {
  public:
@@ -71,7 +110,6 @@ inline bool poll(bool emulated, Reading& reading) {
   if (!received || strlen(body.data) != body.used) return false;
   cJSON* root = cJSON_ParseWithOpts(body.data, nullptr, true);
   const double watts = number(root, "active_power_w");
-  reading.load.grid = watts;
   reading.load.phase[0] = number(root, "active_power_l1_w");
   reading.load.phase[1] = number(root, "active_power_l2_w");
   reading.load.phase[2] = number(root, "active_power_l3_w");
@@ -96,13 +134,20 @@ inline Reading snapshot() {
   xSemaphoreTake(lock, portMAX_DELAY);
   Reading result = latest;
   xSemaphoreGive(lock);
-  if (result.available && millis() - result.receivedAt >= 3 * POLL_MS) result.stale = true;
+  if (result.available && millis() - result.receivedAt >= FRESH_MS) result.stale = true;
   return result;
+}
+
+inline bool setChargingStatus(bool on) {
+  if (!lock) return false;
+  xSemaphoreTake(lock, portMAX_DELAY);
+  latest.carCharging = charging.setManual(on);
+  xSemaphoreGive(lock);
+  return true;
 }
 
 inline void task(void* profile) {
   const bool emulated = *static_cast<const bool*>(profile);
-  CarCharging::Detector charging;
   for (;;) {
     if (WiFi.status() != WL_CONNECTED) {
       vTaskDelay(pdMS_TO_TICKS(250));
@@ -111,14 +156,16 @@ inline void task(void* profile) {
     const uint32_t started = millis();
     Reading reading;
     const bool received = poll(emulated, reading);
-    if (received) reading.carCharging = charging.observe(reading.load, reading.receivedAt, 3 * POLL_MS);
+    xSemaphoreTake(lock, portMAX_DELAY);
+    if (received) {
+      reading.carCharging = charging.observe(reading.load, reading.receivedAt, FRESH_MS);
+      latest = reading;
+      if (!emulated) recordPowerSample(reading);
+    } else if (!latest.available) latest.stale = true;
+    xSemaphoreGive(lock);
     if (received && !reading.simulated) {
       history.record(reading.timestamp, reading.imported * 1000, reading.exported * 1000, reading.watts, !emulated);
     }
-    xSemaphoreTake(lock, portMAX_DELAY);
-    if (received) latest = reading;
-    else latest.stale = true;
-    xSemaphoreGive(lock);
     while (WiFi.status() == WL_CONNECTED && millis() - started < POLL_MS) {
       vTaskDelay(pdMS_TO_TICKS(250));
     }

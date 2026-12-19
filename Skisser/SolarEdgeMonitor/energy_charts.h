@@ -94,24 +94,15 @@ inline String energyChart(const EnergyHistory::View& view, bool daily, bool batt
   return html;
 }
 
-inline String batterySummary(const EnergyHistory::View& view) {
-  String label;
-  if (!isfinite(view.watts)) label = view.today.start ? "Effekt saknas" : "Väntar på batteridata";
-  else {
-    label = "<strong>" + String(fabs(view.watts), 0) + "&nbsp;W</strong>";
-    if (view.watts != 0) label += view.watts > 0 ? " laddning" : " urladdning";
-  }
-  if (view.simulated) label += "<small>Testdata</small>";
-  return label;
-}
-
 inline String todayEnergy(const EnergyHistory::View& view, bool battery) {
   const auto& today = view.days[EnergyHistory::DAYS - 1];
   if (!battery) return today.seconds ? "Idag " + energyLabel(today.first) + "&nbsp;kWh från nätet" : "Idag – kWh från nätet";
-  String label = "Idag laddat ";
-  label += today.seconds ? energyLabel(today.first) + "&nbsp;kWh" : "–";
-  label += " · urladdat ";
-  label += today.secondSeconds ? energyLabel(today.second) + "&nbsp;kWh" : "–";
+  String label = "Idag in ";
+  label += today.seconds ? String(today.first / 1000, 1) : "–";
+  label += " · ut ";
+  label += today.secondSeconds ? String(today.second / 1000, 1) : "–";
+  label.replace('.', ',');
+  label += "&nbsp;kWh";
   return label;
 }
 
@@ -130,12 +121,32 @@ inline String todayMoney(const SpotPrices::Value& amount, bool battery) {
   label += battery ? "Urladdning " : "Intäkt ";
   label += amount.hasIncome ? kronor(amount.income) : "–";
   label += "</span>";
-  if (battery && amount.hasCost && amount.hasIncome) {
-    const double net = amount.income - amount.cost;
-    label += net < -0.005 ? " <span>· Underskott " : net >= 0.005 ? " <span>· Överskott " : " <span>· Netto ";
-    label += kronor(fabs(net)) + "</span>";
-  }
   if (amount.partial) label += " <span>(delbelopp)</span>";
+  return label;
+}
+
+inline String batteryNet(const SpotPrices::Value& amount) {
+  String label;
+  if (amount.hasCost && amount.hasIncome) {
+    const double net = amount.income - amount.cost;
+    label = net < -0.005 ? "Underskott " : net >= 0.005 ? "Överskott " : "Netto ";
+    label += kronor(fabs(net));
+  } else if (amount.hasCost) {
+    label = "Laddning " + kronor(amount.cost);
+  } else if (amount.hasIncome) {
+    label = "Urladdning " + kronor(amount.income);
+  }
+  if (amount.partial && !label.isEmpty()) label += " (delbelopp)";
+  return label;
+}
+
+inline String batteryForecast(double net, bool partial, const char* missing) {
+  if (!isfinite(net)) return String("Prognos: ") + missing;
+  String label = "Dygnsprognos ";
+  if (net >= 0.005) label += '+';
+  else if (net <= -0.005) label += "−";
+  label += kronor(fabs(net));
+  if (partial) label += '*';
   return label;
 }
 

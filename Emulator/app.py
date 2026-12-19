@@ -511,6 +511,19 @@ class Handler(BaseHTTPRequestHandler):
             except (OSError, ValueError, AttributeError):
                 status = 502
                 data = json.dumps({"error": "Kortet svarade inte med versionsinformation."}).encode()
+        elif self.path == "/board/p1-power":
+            if self.headers.get("X-Emulator-Config") != "p1":
+                self.send_error(403)
+                return
+            mime = "application/json"
+            try:
+                with urlopen(f"http://{BOARD_IP}/api/p1-power", timeout=4.0) as response:
+                    data = response.read(16 * 1024 + 1)
+                if len(data) > 16 * 1024:
+                    raise ValueError("Kortets effektlogg är för stor.")
+            except (OSError, ValueError, HTTPException) as error:
+                status = 404 if isinstance(error, HTTPError) and error.code == 404 else 502
+                data = json.dumps({"error": "Kunde inte läsa effektloggen från kortet."}).encode()
         elif self.path in ("/solar/today/live", "/solar/history/live"):
             if self.headers.get("X-Emulator-Config") != "solar-energy":
                 self.send_error(403)

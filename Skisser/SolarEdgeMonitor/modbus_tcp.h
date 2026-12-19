@@ -43,4 +43,20 @@ inline uint32_t doubleWordAt(const uint8_t* bytes) {
   return (uint32_t(wordAt(bytes)) << 16) | wordAt(bytes + 2);
 }
 
+inline bool writeHolding(WiFiClient& client, uint8_t unit, uint16_t address,
+                         uint8_t count, const uint8_t* data) {
+  if (!count || count > 123) return false;
+  const uint8_t bytes = count * 2;
+  const uint8_t header[] = {0, 1, 0, 0, 0, uint8_t(7 + bytes), unit, 16,
+                            uint8_t(address >> 8), uint8_t(address), 0, count, bytes};
+  uint8_t request[13 + 246];
+  memcpy(request, header, sizeof(header));
+  memcpy(request + sizeof(header), data, bytes);
+  if (client.write(request, sizeof(header) + bytes) != sizeof(header) + bytes) return false;
+  uint8_t reply[12];
+  const uint8_t expected[] = {0, 1, 0, 0, 0, 6, unit, 16,
+                              uint8_t(address >> 8), uint8_t(address), 0, count};
+  return readExact(client, reply, sizeof(reply)) && !memcmp(reply, expected, sizeof(reply));
+}
+
 }  // namespace ModbusTcp

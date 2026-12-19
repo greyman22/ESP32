@@ -4,59 +4,114 @@
 #include <WiFiClientSecure.h>
 #include "energy_history.h"
 
+namespace ForecastData {
+
+constexpr uint32_t FRESH_SECONDS = 3600;
+constexpr uint32_t MAX_WEATHER_AGE = 86400;
+enum State { Missing, Fresh, Stored };
+
+constexpr bool recent(uint32_t received, time_t now, uint32_t seconds) {
+  return received && now >= received && now - received < seconds;
+}
+
+inline const char* dateKey(uint32_t day) {
+  return EnergyHistory::dayNumber(day) % 2 ? "odd" : "even";
+}
+
+template <typename T>
+bool load(const char* space, uint32_t day, T& result) {
+  Preferences settings;
+  if (!settings.begin(space, true)) return false;
+  T saved = {};
+  const auto* key = dateKey(day);
+  const bool valid = settings.getBytesLength(key) == sizeof(saved) &&
+      settings.getBytes(key, &saved, sizeof(saved)) == sizeof(saved) && saved.start == day;
+  settings.end();
+  if (valid) result = saved;
+  return valid;
+}
+
+template <typename T>
+void save(const char* space, const T& result) {
+  Preferences settings;
+  if (!settings.begin(space)) return;
+  settings.putBytes(dateKey(result.start), &result, sizeof(result));
+  settings.end();
+}
+
+}  // namespace ForecastData
+
 namespace SpotPrices {
 
 struct Snapshot {
   uint32_t start;
   float prices[EnergyHistory::QUARTERS];
   unsigned count;
+  uint32_t receivedAt = 0;
+  bool stored = false;
 };
 
-struct Value {
-  double cost = 0;
-  double income = 0;
-  bool hasCost = false;
-  bool hasIncome = false;
-  bool partial = false;
-};
+using Value = EnergyHistory::Money;
+constexpr char STORAGE_NAMESPACE[] = "forecast-price";
+static_assert(sizeof(STORAGE_NAMESPACE) <= 16, "Price cache namespace must fit in NVS");
 
 static Snapshot latest = {};
 static Snapshot previous = {};
+static Snapshot nextDay = {};
+static uint32_t bridgeTime = 0, bridgeTimeAt = 0;
 static portMUX_TYPE pricesLock = portMUX_INITIALIZER_UNLOCKED;
-
-inline void snapshot(Snapshot& result) {
-  portENTER_CRITICAL(&pricesLock);
-  result = latest;
-  portEXIT_CRITICAL(&pricesLock);
-}
 
 inline bool snapshotForDay(uint32_t start, Snapshot& result) {
   portENTER_CRITICAL(&pricesLock);
-  const Snapshot* source = latest.start == start ? &latest : previous.start == start ? &previous : nullptr;
+  const Snapshot* source = !start ? nullptr : latest.start == start ? &latest :
+      previous.start == start ? &previous : nextDay.start == start ? &nextDay : nullptr;
   if (source) result = *source;
   portEXIT_CRITICAL(&pricesLock);
   return source != nullptr;
 }
 
+inline time_t displayTime() {
+  const auto now = time(nullptr);
+  if (now >= EnergyHistory::VALID_CLOCK) return now;
+  portENTER_CRITICAL(&pricesLock);
+  const auto result = bridgeTime ? bridgeTime + (millis() - bridgeTimeAt) / 1000 : 0;
+  portEXIT_CRITICAL(&pricesLock);
+  return result;
+}
+
+inline void snapshot(Snapshot& result) {
+  if (!snapshotForDay(EnergyHistory::midnight(displayTime()), result)) {
+    portENTER_CRITICAL(&pricesLock);
+    result = latest;
+    portEXIT_CRITICAL(&pricesLock);
+  }
+}
+
+inline ForecastData::State state(const Snapshot& prices, time_t now) {
+  if (!prices.count) return ForecastData::Missing;
+  return prices.stored || !ForecastData::recent(prices.receivedAt, now, ForecastData::FRESH_SECONDS)
+      ? ForecastData::Stored : ForecastData::Fresh;
+}
+
+inline void addValue(Value& result, const EnergyHistory::Bin& bin, double price) {
+  if (!isfinite(price)) {
+    result.partial |= (bin.seconds && bin.first > 0) || (bin.secondSeconds && bin.second > 0);
+    return;
+  }
+  if (bin.seconds) {
+    result.cost += bin.first * price / 1000;
+    result.hasCost = true;
+  }
+  if (bin.secondSeconds) {
+    result.income += bin.second * price / 1000;
+    result.hasIncome = true;
+  }
+}
+
 inline Value value(const EnergyHistory::View& energy, const Snapshot& prices) {
   Value result;
   if (energy.simulated || !prices.count || energy.today.start != prices.start) return result;
-  for (int i = 0; i < energy.today.count; ++i) {
-    const auto& bin = energy.today.bins[i];
-    const double price = prices.prices[i];
-    if (!isfinite(price)) {
-      result.partial |= (bin.seconds && bin.first > 0) || (bin.secondSeconds && bin.second > 0);
-      continue;
-    }
-    if (bin.seconds) {
-      result.cost += bin.first * price / 1000;
-      result.hasCost = true;
-    }
-    if (bin.secondSeconds) {
-      result.income += bin.second * price / 1000;
-      result.hasIncome = true;
-    }
-  }
+  for (int i = 0; i < energy.today.count; ++i) addValue(result, energy.today.bins[i], prices.prices[i]);
   return result;
 }
 
@@ -95,8 +150,9 @@ inline void add(Snapshot& prices, time_t stamp, const cJSON* entry) {
   prices.prices[index] = entry->valuedouble;
 }
 
-inline void poll(WiFiClientSecure& secure, bool emulated) {
-  Snapshot prices = {};
+inline bool download(WiFiClientSecure& secure, bool emulated, uint32_t day, bool forTomorrow, Snapshot& prices) {
+  prices = {};
+  prices.start = day;
   for (auto& price : prices.prices) price = NAN;
   HTTPClient http;
   WiFiClient local;
@@ -104,29 +160,31 @@ inline void poll(WiFiClientSecure& secure, bool emulated) {
   http.setConnectTimeout(2000);
   http.setTimeout(emulated ? 20000 : 4500);
   if (emulated) {
-    if (!http.begin(local, "http://192.0.2.10:8080/spot-prices")) return;
+    if (!http.begin(local, forTomorrow ? "http://192.0.2.10:8080/spot-prices-tomorrow" :
+                                       "http://192.0.2.10:8080/spot-prices")) return false;
   } else {
-    const time_t now = time(nullptr);
-    prices.start = EnergyHistory::midnight(now);
-    if (!prices.start) return;
-    const auto count = (EnergyHistory::nextMidnight(prices.start) - prices.start) / EnergyHistory::QUARTER_SECONDS;
-    portENTER_CRITICAL(&pricesLock);
-    const bool complete = latest.start == prices.start && latest.count == count;
-    portEXIT_CRITICAL(&pricesLock);
-    if (complete) return;
+    const time_t stamp = day;
     tm date;
     char path[20];
-    if (!localtime_r(&now, &date) || !strftime(path, sizeof(path), "%Y/%m-%d", &date)) return;
-    if (!http.begin(secure, String("https://www.elprisetjustnu.se/api/v1/prices/") + path + "_SE3.json")) return;
+    if (!day || !localtime_r(&stamp, &date) || !strftime(path, sizeof(path), "%Y/%m-%d", &date)) return false;
+    if (!http.begin(secure, String("https://www.elprisetjustnu.se/api/v1/prices/") + path + "_SE3.json")) return false;
   }
 
   PriceBody body;
   const bool received = http.GET() == HTTP_CODE_OK && http.writeToStream(&body) > 0;
   http.end();
-  if (!received) return;
+  if (!received) return false;
   cJSON* root = cJSON_ParseWithOpts(body.text.c_str(), nullptr, true);
-  if (!root) return;
+  if (!root) return false;
   if (emulated) {
+    const auto* clock = cJSON_GetObjectItemCaseSensitive(root, "now");
+    if (cJSON_IsNumber(clock) && clock->valuedouble >= EnergyHistory::VALID_CLOCK &&
+        clock->valuedouble < UINT32_MAX - 90000) {
+      portENTER_CRITICAL(&pricesLock);
+      bridgeTime = uint32_t(clock->valuedouble);
+      bridgeTimeAt = millis();
+      portEXIT_CRITICAL(&pricesLock);
+    }
     const auto* entries = cJSON_GetObjectItemCaseSensitive(root, "prices");
     if (cJSON_IsObject(entries)) {
       for (const cJSON* entry = entries->child; entry; entry = entry->next) {
@@ -145,21 +203,75 @@ inline void poll(WiFiClientSecure& secure, bool emulated) {
     }
   }
   cJSON_Delete(root);
-  if (!prices.count) return;
+  prices.receivedAt = displayTime();
+  return prices.count != 0;
+}
 
+inline void publish(const Snapshot& prices, bool forTomorrow) {
   portENTER_CRITICAL(&pricesLock);
-  if (latest.start != prices.start) {
-    previous = latest;
+  if (forTomorrow) {
+    if (nextDay.start < prices.start ||
+        (nextDay.start == prices.start && nextDay.receivedAt <= prices.receivedAt)) nextDay = prices;
+  } else if (latest.start < prices.start ||
+             (latest.start == prices.start && latest.receivedAt <= prices.receivedAt)) {
+    if (latest.start != prices.start && latest.start) previous = latest;
     latest = prices;
   }
-  else {
-    for (int i = 0; i < EnergyHistory::QUARTERS; ++i) {
-      if (!isfinite(prices.prices[i])) continue;
-      if (!isfinite(latest.prices[i])) ++latest.count;
-      latest.prices[i] = prices.prices[i];
-    }
-  }
   portEXIT_CRITICAL(&pricesLock);
+}
+
+inline void poll(WiFiClientSecure& secure, bool emulated, Snapshot* requested = nullptr) {
+  const auto now = displayTime();
+  const auto today = EnergyHistory::midnight(now);
+  const auto day = requested ? requested->start : today;
+  if (!emulated && !day) return;
+  const bool forTomorrow = requested && day > today;
+  const auto expected = day ? (EnergyHistory::nextMidnight(day) - day) / EnergyHistory::QUARTER_SECONDS : 0;
+  Snapshot previousPrices = {};
+  if (!snapshotForDay(day, previousPrices) && !emulated && day &&
+      ForecastData::load(STORAGE_NAMESPACE, day, previousPrices)) {
+    previousPrices.stored = true;
+    if (previousPrices.count == expected && previousPrices.receivedAt <= now)
+      publish(previousPrices, forTomorrow);
+    else previousPrices = {};
+  }
+  if (previousPrices.count && previousPrices.count == expected && state(previousPrices, now) == ForecastData::Fresh) {
+    if (requested) *requested = previousPrices;
+    else publish(previousPrices, false);
+    return;
+  }
+  Snapshot prices;
+  if (WiFi.status() != WL_CONNECTED || !download(secure, emulated, day, forTomorrow, prices)) {
+    prices = previousPrices;
+    prices.stored = true;
+  } else if (prices.count < expected && previousPrices.count) {
+    for (unsigned i = 0; i < expected && i < EnergyHistory::QUARTERS; ++i) {
+      if (!isfinite(prices.prices[i]) && isfinite(previousPrices.prices[i])) {
+        prices.prices[i] = previousPrices.prices[i];
+        ++prices.count;
+        prices.stored = true;
+      }
+    }
+    if (prices.stored) prices.receivedAt = previousPrices.receivedAt;
+  }
+  if (!prices.count) return;
+  if (!emulated && prices.count == expected && !prices.stored) ForecastData::save(STORAGE_NAMESPACE, prices);
+  publish(prices, forTomorrow);
+  if (requested) *requested = prices;
+}
+
+inline void pollTomorrow(WiFiClientSecure& secure, bool emulated) {
+  const auto today = EnergyHistory::midnight(displayTime());
+  if (!today) return;
+  const auto day = EnergyHistory::nextMidnight(today);
+  static uint32_t attemptedDay = 0, lastAttempt = 0;
+  if (attemptedDay == day && millis() - lastAttempt < 300000) return;
+  Snapshot prices = {};
+  attemptedDay = day;
+  lastAttempt = millis();
+  prices = {};
+  prices.start = day;
+  poll(secure, emulated, &prices);
 }
 
 }  // namespace SpotPrices

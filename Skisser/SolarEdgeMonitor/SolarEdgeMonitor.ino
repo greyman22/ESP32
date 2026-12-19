@@ -5,8 +5,10 @@
 #include "device_status.h"
 #include "solar_history.h"
 #include "battery_meter.h"
+#include "battery_schedule.h"
 #include "modbus_tcp.h"
 #include "quarter_archive.h"
+#include "tax_ledger.h"
 #include <esp_ota_ops.h>
 #include <esp_partition.h>
 
@@ -100,6 +102,24 @@ String stateName(uint16_t code) {
   return String("Statuskod ") + String(code);
 }
 
+void snapshotEnergy(bool battery, EnergyHistory::View& view) {
+  BatteryMeter::snapshot(emulated, battery, view);
+  if (!emulated) QuarterArchive::attachMoney(view, battery);
+}
+
+void setChargingStatus() {
+  if (server.header("X-Charging-Control") != "dashboard") {
+    server.send(403, "text/plain", "");
+    return;
+  }
+  const String status = server.arg("mode");
+  if (status != "on" && status != "off") {
+    server.send(400, "text/plain", "");
+    return;
+  }
+  server.send(P1Meter::setChargingStatus(status == "on") ? 204 : 503, "text/plain", "");
+}
+
 void showPage() {
   String page;
   page.reserve(800);
@@ -120,7 +140,8 @@ void showPage() {
   }
   const uint16_t power = reg(40083);
   const int16_t scale = int16_t(reg(40084));
-  const double watts = hasSample && power != 0x8000 && scale >= -10 && scale <= 10
+  const double watts = hasSample && millis() - lastGood < 3 * pollMs &&
+      power != 0x8000 && scale >= -10 && scale <= 10
       ? int16_t(power) * pow(10.0, scale) : NAN;
   const auto bitcoin = DeviceStatus::bitcoinQuote();
   const String release = emulated ? "Testbygge " + String(DeviceStatus::BUILD_ID) : DeviceStatus::releaseSummary();
@@ -132,16 +153,46 @@ void showPage() {
       + "</div><div class=\"month\">"
       + Dashboard::marketChart(bitcoin.closing, BitcoinMarket::DAYS, 30, bitcoin.usd) + "</div>";
   const auto solarEnergy = SolarHistory::snapshot();
-  BatteryMeter::snapshot(emulated, false, gridEnergy);
-  BatteryMeter::snapshot(emulated, true, batteryEnergy);
+  snapshotEnergy(false, gridEnergy);
+  snapshotEnergy(true, batteryEnergy);
   SpotPrices::snapshot(spotPrices);
+  bool forecastPartial = false;
+  const char* forecastMissing = "";
+  const auto forecast = BatterySchedule::forecastBalance(batteryEnergy, spotPrices, time(nullptr), forecastPartial,
+                                                         forecastMissing);
   const String dashboard = Dashboard::page(release, history,
-      Dashboard::wholeNumber(watts), page, Dashboard::wholeNumber(bitcoin.usd), source,
+      watts, page, Dashboard::wholeNumber(bitcoin.usd), source,
       DeviceStatus::bitcoinStatus(bitcoin, emulated), change, charts,
-      Dashboard::solarToday(solarEnergy), Dashboard::solarChart(solarEnergy),
-      P1Meter::snapshot(), News::snapshot(), gridEnergy, batteryEnergy, spotPrices);
+      solarEnergy,
+      P1Meter::snapshot(), News::snapshot(), gridEnergy, batteryEnergy, spotPrices, !emulated,
+      forecast, forecastPartial, forecastMissing, hasSample && millis() - lastGood < 3 * pollMs,
+      BatterySchedule::weatherStatus(time(nullptr)));
   server.sendHeader("Cache-Control", "no-store");
   server.send(200, "text/html; charset=utf-8", dashboard);
+}
+
+void showPowerTrace() {
+  static P1Meter::PowerSample samples[P1Meter::POWER_TRACE_SAMPLES];
+  const unsigned count = P1Meter::copyPowerTrace(samples);
+  String json;
+  if (!json.reserve(2 + count * 48)) {
+    server.send(503, "text/plain", "För lite ledigt minne för effektloggen.");
+    return;
+  }
+  json = "[";
+  for (unsigned i = 0; i < count; ++i) {
+    if (i) json += ',';
+    json += '[';
+    json += String(samples[i].timestamp);
+    for (auto watts : samples[i].watts) {
+      json += ',';
+      json += watts == P1Meter::MISSING_POWER ? String("null") : String(watts);
+    }
+    json += ']';
+  }
+  json += ']';
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json", json);
 }
 
 void showSolarEnergy() {
@@ -158,9 +209,9 @@ void showSolarEnergy() {
 void showEnergyHistory() {
   const bool battery = server.uri() == "/api/battery";
   auto& data = battery ? batteryEnergy : gridEnergy;
-  BatteryMeter::snapshot(emulated, battery, data);
+  snapshotEnergy(battery, data);
   server.sendHeader("Cache-Control", "no-store");
-  bool available = isfinite(data.watts);
+  bool available = isfinite(data.watts) || isfinite(data.batterySoc);
   for (const auto& day : data.days) available |= day.seconds > 0;
   if (!data.today.start || (battery && !available)) {
     server.send(503, "application/json", "{\"error\":\"Energikälla saknas eller väntar på mätdata.\"}");
@@ -224,6 +275,7 @@ void setup() {
     SolarHistory::load();
     solarQuarters.begin("solar-quarter", false);
     QuarterArchive::begin();
+    TaxLedger::begin();
   } else {
     setenv("TZ", DeviceStatus::TIME_ZONE, 1);
     tzset();
@@ -258,6 +310,7 @@ void setup() {
   }
   BatteryMeter::history.begin("bat-power", true);
   BatteryMeter::lock = xSemaphoreCreateMutex();
+  BatteryMeter::dongleLock = xSemaphoreCreateMutex();
   if (!BatteryMeter::lock || xTaskCreate(BatteryMeter::task, "Battery", 12288, &emulated, 1, nullptr) != pdPASS) {
     monitorLog().println("[Batteri] Kunde inte starta insamlingen.");
   }
@@ -266,17 +319,24 @@ void setup() {
   server.on("/api/solar-energy/history", HTTP_GET, showSolarEnergy);
   server.on("/api/grid-energy", HTTP_GET, showEnergyHistory);
   server.on("/api/battery", HTTP_GET, showEnergyHistory);
+  BatterySchedule::routes(server, emulated);
   server.on("/api/build", HTTP_GET, showBuildStatus);
   if (!emulated) {
-    const char* headers[] = {"X-Quarter-Archive"};
-    server.collectHeaders(headers, 1);
+    server.on("/api/p1-power", HTTP_GET, showPowerTrace);
+    server.on("/api/car-charging", HTTP_POST, setChargingStatus);
+    const char* headers[] = {"X-Quarter-Archive", "X-Charging-Control", "X-Battery-Schedule"};
+    server.collectHeaders(headers, 3);
     QuarterArchive::routes(server);
+    TaxLedger::routes(server);
   }
 }
 
 void loop() {
   static bool online = false;
-  if (!emulated) QuarterArchive::poll(P1Meter::history, solarQuarters, BatteryMeter::history);
+  if (!emulated) {
+    QuarterArchive::poll(P1Meter::history, solarQuarters, BatteryMeter::history);
+    TaxLedger::poll();
+  }
   if (WiFi.status() != WL_CONNECTED) {
     if (online) {
 #if !__has_include("ota_config.h")

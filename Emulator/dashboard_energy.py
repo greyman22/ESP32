@@ -35,9 +35,19 @@ def board_view(board_ip, endpoint, today):
             or not isinstance(view.get("quarters"), list) or len(view["quarters"]) != len(starts)
             or not isinstance(view.get("days"), list) or len(view["days"]) != 10):
         raise ValueError("Kortets energisvar är ogiltigt eller inaktuellt.")
+    money = view.get("past_money")
+    if (not isinstance(money, list) or len(money) != 3 or
+            any(not isinstance(day, list) or len(day) != 3 or type(day[2]) is not bool
+                or any(value is not None and (type(value) not in (int, float) or not -1e12 <= value <= 1e12)
+                       for value in day[:2]) for day in money)):
+        view.pop("past_money", None)
     watts = view["watts"]
     if watts is not None and (type(watts) not in (int, float) or not -10**9 <= watts <= 10**9):
         raise ValueError("Kortets energisvar har ogiltig effekt.")
+    for key, maximum in (("battery_soc", 100), ("battery_stored_kwh", float("inf"))):
+        value = view.get(key)
+        if type(value) not in (int, float) or not 0 <= value <= maximum or value == float("inf"):
+            view.pop(key, None)
     battery = endpoint == "battery"
     lengths = (3,) if battery else (3, 4)
     for key, limit in (("quarters", QUARTER_SECONDS), ("days", 90000)):
@@ -103,8 +113,11 @@ def grid_view(today, board):
         if ago and board:
             aggregate = prefer_coverage(aggregate, board["days"][9 - ago])
         days.append(aggregate)
-    return dict(start=intervals.start // 1000, watts=board["watts"] if board else None,
+    view = dict(start=intervals.start // 1000, watts=board["watts"] if board else None,
                 simulated=False, quarters=quarters, days=days)
+    if board and "past_money" in board:
+        view["past_money"] = board["past_money"]
+    return view
 
 
 def more_battery_coverage(board, local):
@@ -115,7 +128,7 @@ def battery_view(today, board):
     # Poll the dongle directly while the board lacks a collector for its power register.
     board_collects = board and (board["watts"] is not None or board.get("estimated") is True)
     local = direct_battery.view(today, poll=not board_collects)
-    if not board or not (board["watts"] is not None or any(board["days"])):
+    if not board or not (board["watts"] is not None or any(board["days"]) or board.get("battery_soc") is not None):
         return local
     quarters = [more_battery_coverage(remote, direct) for remote, direct in zip(board["quarters"], local["quarters"])]
     days = [more_battery_coverage(remote, direct) for remote, direct in zip(board["days"], local["days"])]

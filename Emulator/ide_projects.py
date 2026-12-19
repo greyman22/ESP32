@@ -9,7 +9,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-from build import CORE, DATA, SKETCHES, TOOLS, digest, flash_image, inputs, validate
+from build import BOARD as PROJECT_BOARD, CORE, DATA, SKETCHES, TOOLS, digest, flash_image, inputs, validate
 
 BOARD = "arduino:esp32:nano_nora"
 BUILD_ROOT = TOOLS / "arbete" / "emulator-builds"
@@ -123,14 +123,29 @@ def compile_project(sketch):
     if not cli:
         raise ValueError("Arduino CLI hittades inte. Installera Arduino IDE med kortpaketet för Nano ESP32.")
     folder.mkdir(parents=True, exist_ok=True)
-    build_dir = folder / "cache"
     config = Path.home() / ".arduinoIDE/arduino-cli.yaml"
     command = [cli]
     if config.is_file():
         command.extend(["--config-file", str(config)])
-    command.extend(["compile", "--fqbn", BOARD, "--build-path", str(build_dir), "--verbose", str(sketch)])
-    print(f"Bygger {sketch.name} för Arduino Nano ESP32 …", flush=True)
-    subprocess.run(command, env=dict(os.environ, ARDUINO_DIRECTORIES_DATA=str(DATA)), check=True)
+    temp_dir = folder / "temp"
+    temp_dir.mkdir(exist_ok=True)
+    cache_dir = BUILD_ROOT / "core-cache"
+    cache_dir.mkdir(exist_ok=True)
+    env = dict(os.environ, ARDUINO_DIRECTORIES_DATA=str(DATA), TEMP=str(temp_dir), TMP=str(temp_dir),
+               ARDUINO_BUILD_CACHE_PATH=str(cache_dir))
+    tool_names = ("esp-x32", "esptool_py", "esp32s3-libs")
+    project_tools = CORE.is_dir() and all((TOOLS / name).is_dir() for name in tool_names)
+    board = PROJECT_BOARD if project_tools else BOARD
+    build_dir = folder / ("project-cache" if project_tools else "cache")
+    compile_args = ["compile", "--fqbn", board, "--jobs", "4", "--build-path", str(build_dir), "--verbose"]
+    if project_tools:
+        print(f"Bygger {sketch.name} för Arduino Nano ESP32 med projektets ESP32-verktyg …", flush=True)
+        env["ARDUINO_DIRECTORIES_USER"] = str(TOOLS / "board")
+        for tool in tool_names:
+            compile_args.extend(["--build-property", f"runtime.tools.{tool}.path={TOOLS / tool}"])
+    else:
+        print(f"Bygger {sketch.name} för Arduino Nano ESP32 med Arduino IDE:s kortpaket …", flush=True)
+    subprocess.run(command + compile_args + [str(sketch)], env=env, check=True)
     blobs = read_ide_artifacts(build_dir, sketch.name)
     if source_files(sketch) != files:
         raise ValueError("Skissen ändrades under bygget. Starta ett nytt bygge.")

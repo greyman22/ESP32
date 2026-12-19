@@ -35,6 +35,7 @@ static EnergyHistory::Day samples;
 static SpotPrices::Snapshot prices;
 static Row measured[EnergyHistory::QUARTERS];
 static uint8_t transfer[sizeof(Header) + sizeof(measured)];
+static uint32_t unfinishedGridDay = 0;
 
 inline uint32_t checksum(const Row& row) {
   uint32_t crc = UINT32_MAX;
@@ -178,6 +179,50 @@ inline uint32_t cutoff(uint32_t today, int months, int days) {
   return mktime(&local);
 }
 
+inline void readMoney(uint32_t start, SpotPrices::Value (&amounts)[2]) {
+  String filename = path(start, ".qar");
+  if (!FFat.exists(filename)) filename = path(start, ".sav");
+  if (!FFat.exists(filename)) return;
+  File file = FFat.open(filename);
+  if (!file || !validHeader(file, start)) return;
+  const auto count = countForDay(start);
+  uint32_t coverage[2][2] = {};
+  for (unsigned i = 0; i < count; ++i) {
+    Row row;
+    if (file.read(reinterpret_cast<uint8_t*>(&row), sizeof(row)) != sizeof(row)) break;
+    if (checksum(row) != row.checksum) continue;
+    const double price = row.price == MISSING_PRICE ? NAN : row.price / 100000.0;
+    for (unsigned source = 0; source < 2; ++source) {
+      const unsigned channel = source ? 3 : 0;
+      const EnergyHistory::Bin bin = {float(row.wh[channel]), float(row.wh[channel + 1]),
+          row.seconds[channel], row.seconds[channel + 1]};
+      if (bin.seconds > EnergyHistory::QUARTER_SECONDS || bin.secondSeconds > EnergyHistory::QUARTER_SECONDS) continue;
+      coverage[source][0] += bin.seconds;
+      coverage[source][1] += bin.secondSeconds;
+      SpotPrices::addValue(amounts[source], bin, price);
+    }
+  }
+  const unsigned expected = count * EnergyHistory::QUARTER_SECONDS;
+  for (unsigned source = 0; source < 2; ++source)
+    amounts[source].partial |= min(coverage[source][0], coverage[source][1]) + 60 < expected;
+}
+
+inline void attachMoney(EnergyHistory::View& view, bool battery) {
+  if (!ready || !view.today.start) return;
+  static SpotPrices::Value history[EnergyHistory::OVERVIEW_PAST_DAYS][2];
+  static uint32_t day = 0, refreshed = 0;
+  if (day != view.today.start || millis() - refreshed >= 60000) {
+    day = view.today.start;
+    for (int i = 0; i < EnergyHistory::OVERVIEW_PAST_DAYS; ++i) {
+      history[i][0] = history[i][1] = {};
+      readMoney(cutoff(day, 0, EnergyHistory::OVERVIEW_PAST_DAYS - i), history[i]);
+    }
+    refreshed = millis();
+  }
+  for (int i = 0; i < EnergyHistory::OVERVIEW_PAST_DAYS; ++i)
+    view.pastMoney[i] = history[i][battery];
+}
+
 inline uint32_t fileDay(const char* name, bool& saved) {
   if (!name) return 0;
   const char* slash = strrchr(name, '/');
@@ -204,7 +249,7 @@ inline void prune(uint32_t today) {
 }
 
 inline void poll(EnergyHistory::Recorder& grid, EnergyHistory::Recorder& solar, EnergyHistory::Recorder& battery) {
-  static uint32_t lastRun = 0, lastPrune = 0;
+  static uint32_t lastRun = 0, lastPrune = 0, settledToday = 0;
   if (!ready || (lastRun && millis() - lastRun < 30000)) return;
   const time_t now = time(nullptr);
   const uint32_t today = EnergyHistory::midnight(now);
@@ -214,12 +259,21 @@ inline void poll(EnergyHistory::Recorder& grid, EnergyHistory::Recorder& solar, 
     prune(today);
     lastPrune = today;
   }
-  if (now - today <= FINISH_SECONDS) capture(cutoff(today, 0, 1), today, grid, solar, battery);
+  if (settledToday != today) {
+    const time_t gridStamp = grid.lastSample();
+    const uint32_t yesterday = cutoff(today, 0, 1);
+    capture(yesterday, today, grid, solar, battery);
+    // Keep yesterday writable until the next counter reading accounts for a gap across midnight.
+    const bool waitingForGrid = gridStamp && gridStamp < today;
+    unfinishedGridDay = waitingForGrid ? yesterday : 0;
+    if (!waitingForGrid && now - today > FINISH_SECONDS) settledToday = today;
+  }
   capture(today, now, grid, solar, battery);
 }
 
 inline bool exportable(uint32_t start) {
-  return start && EnergyHistory::nextMidnight(start) + FINISH_SECONDS + 30 <= time(nullptr);
+  return start && start != unfinishedGridDay &&
+      EnergyHistory::nextMidnight(start) + FINISH_SECONDS + 30 <= time(nullptr);
 }
 
 inline String digest(File& file) {
