@@ -197,9 +197,34 @@ def change_test_period(unit, *, original_end, restore=False):
     print(f"OK | verifierat {clock(start)}–{clock(new_end)} | övriga register i schemat är identiska")
 
 
+def read_energy(unit):
+    results = 0
+    for register, label in ((37784, "Idag"), (37780, "Totalt")):
+        try:
+            raw = read_registers(unit, register, 4)
+            charge, discharge = struct.unpack(">II", raw)
+            if max(charge, discharge) >= 0x7FFFFFFF:
+                raise ValueError(f"Ogiltigt räknarvärde, rådata {raw.hex(' ')}")
+            print(f"{label} | in {charge / 100:.2f} kWh | ut {discharge / 100:.2f} kWh")
+            results += 1
+        except PermissionError:
+            raise
+        except (OSError, ValueError) as error:
+            print(f"{label} | register {register}–{register + 3} | {error}", flush=True)
+    if not results:
+        raise ValueError("Ingen energiräknare gick att läsa.")
+    try:
+        cutoff, = struct.unpack(">H", read_registers(unit, 47082, 1))
+        if cutoff > 1000:
+            raise ValueError("Ogiltig laddningsnivå.")
+        print(f"Urladdningsgräns | {cutoff / 10:.1f} %")
+    except (OSError, ValueError) as error:
+        print(f"Urladdningsgräns | register 47082 | {error}")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Läser batteridata och kan göra en avgränsad ändring av tidsschemat.")
-    probes = {"effekt": read_power, "status": read_status, "schema": read_schedule}
+    probes = {"effekt": read_power, "status": read_status, "energi": read_energy, "schema": read_schedule}
     parser.add_argument("test", choices=(*probes, "schema-test"), nargs="?", default="effekt")
     parser.add_argument("--unit", type=int, help="Prova enbart detta Modbus-ID.")
     parser.add_argument("--from-end", type=end_minutes, help="Nuvarande sluttid för schema-test (standard 09:58).")

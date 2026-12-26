@@ -26,8 +26,7 @@ inline String priceGauge(time_t now) {
       SpotPrices::snapshotForDay(day, cache);
       cachedDay = day;
     }
-    const auto index = day ? (stamp - day) / quarter : EnergyHistory::QUARTERS;
-    const float price = prices[i] = cache.count && index < EnergyHistory::QUARTERS ? cache.prices[index] : NAN;
+    const float price = prices[i] = SpotPrices::priceAt(cache, stamp);
     if (i == 4 && isfinite(price)) stored = SpotPrices::state(cache, now) == ForecastData::Stored;
     if (isfinite(price)) {
       low = fminf(low, price);
@@ -92,20 +91,27 @@ inline String priceChart(uint32_t day, time_t now, bool tomorrow) {
   if (low < 0) axis(low, "energy-axis");
   if (high > 0) axis(high, "energy-axis");
   if (low == 0 || high == 0) axis((low + high) / 2, "energy-axis");
-  String bars, active;
+  String bars, active, values;
   bars.reserve(slots * 18);
+  values.reserve(slots * 65);
   for (unsigned i = 0; i < slots; ++i) {
     const time_t stamp = day + i * quarter;
-    tm local;
-    if (localtime_r(&stamp, &local) && local.tm_min == 0 && local.tm_hour % 6 == 0) {
+    tm local = {};
+    char label[16] = {};
+    localtime_r(&stamp, &local);
+    if (local.tm_min == 0 && local.tm_hour % 6 == 0) {
       html += "<text text-anchor='middle' x='" + String(x(i), 1) + "' y='123'>";
       if (local.tm_hour < 10) html += '0';
       html += local.tm_hour;
       html += "</text>";
     }
     const float price = prices.prices[i];
+    const bool current = !tomorrow && stamp <= now && now < stamp + quarter;
+    strftime(label, sizeof(label), slots == 100 && local.tm_hour == 2 ? "%H:%M %Z" : "%H:%M", &local);
+    values += current ? "<div class='current' aria-current='time'><dt>" : "<div><dt>";
+    values += String(label) + "</dt><dd>" + priceLabel(price) + "</dd></div>";
     if (!isfinite(price)) continue;
-    auto& path = !tomorrow && stamp <= now && now < stamp + quarter ? active : bars;
+    auto& path = current ? active : bars;
     path += "M" + String(x(i) + 129.f / slots, 1) + " " + String(y(0), 1) + "v" +
         String(price == 0 ? -1.f : y(price) - y(0), 1);
   }
@@ -113,6 +119,7 @@ inline String priceChart(uint32_t day, time_t now, bool tomorrow) {
   html += "<path class='price-bars' stroke-width='" + width + "' d='" + bars + "'/>";
   if (!active.isEmpty()) html += "<path class='price-current' stroke-width='" + width + "' d='" + active + "'/>";
   html += "<text x='301' y='123' text-anchor='middle'>24</text></svg>";
+  html += "<dl class='price-values' aria-label='Spotpris per kvart i kronor per kWh'>" + values + "</dl>";
   if (prices.count < slots) html += "<small>Vissa kvartspriser saknas.</small>";
   if (stored) html += "<small>* Sparade prisuppgifter.</small>";
   return html + "</figure>";

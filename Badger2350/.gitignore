@@ -1,0 +1,5 @@
+# Original snapshot and private settings must remain local.
+/Originalbackup/
+/secrets.py
+/**/secrets.py
+/**/wifi_local.py

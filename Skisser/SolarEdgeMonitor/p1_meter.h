@@ -7,6 +7,7 @@
 #include <freertos/semphr.h>
 #include <math.h>
 #include "car_charging.h"
+#include "car_charge_history.h"
 #include "energy_history.h"
 
 namespace P1Meter {
@@ -129,9 +130,17 @@ inline bool poll(bool emulated, Reading& reading) {
   return true;
 }
 
+// Call while holding the P1 lock.
+inline void expireCharging(uint32_t now) {
+  if (!charging.expire(now)) return;
+  latest.carCharging = {};
+  CarChargeHistory::record(time(nullptr), 0, false);
+}
+
 inline Reading snapshot() {
   if (!lock) return {};
   xSemaphoreTake(lock, portMAX_DELAY);
+  expireCharging(millis());
   Reading result = latest;
   xSemaphoreGive(lock);
   if (result.available && millis() - result.receivedAt >= FRESH_MS) result.stale = true;
@@ -141,7 +150,10 @@ inline Reading snapshot() {
 inline bool setChargingStatus(bool on) {
   if (!lock) return false;
   xSemaphoreTake(lock, portMAX_DELAY);
-  latest.carCharging = charging.setManual(on);
+  const auto now = millis();
+  expireCharging(now);
+  latest.carCharging = charging.setManual(on, now);
+  CarChargeHistory::record(time(nullptr), latest.carCharging.watts, true);
   xSemaphoreGive(lock);
   return true;
 }
@@ -149,6 +161,9 @@ inline bool setChargingStatus(bool on) {
 inline void task(void* profile) {
   const bool emulated = *static_cast<const bool*>(profile);
   for (;;) {
+    xSemaphoreTake(lock, portMAX_DELAY);
+    expireCharging(millis());
+    xSemaphoreGive(lock);
     if (WiFi.status() != WL_CONNECTED) {
       vTaskDelay(pdMS_TO_TICKS(250));
       continue;
@@ -157,10 +172,21 @@ inline void task(void* profile) {
     Reading reading;
     const bool received = poll(emulated, reading);
     xSemaphoreTake(lock, portMAX_DELAY);
+    expireCharging(millis());
     if (received) {
+      const auto& phases = reading.load.phase;
+      const bool validPhases = isfinite(phases[0]) && isfinite(phases[1]) && isfinite(phases[2]);
+      if (!emulated && validPhases)
+        CarChargeHistory::recover(reading.timestamp, reading.load, reading.receivedAt, charging);
       reading.carCharging = charging.observe(reading.load, reading.receivedAt, FRESH_MS);
       latest = reading;
-      if (!emulated) recordPowerSample(reading);
+      if (!emulated) {
+        recordPowerSample(reading);
+        const int phase = charging.pendingStop() ? 0 : reading.carCharging.phase;
+        if (reading.carCharging.manual || validPhases)
+          CarChargeHistory::record(reading.timestamp, reading.carCharging.watts, reading.carCharging.manual,
+                                   charging.delaySeconds(), phase, phase ? phases[phase - 1] : NAN);
+      }
     } else if (!latest.available) latest.stale = true;
     xSemaphoreGive(lock);
     if (received && !reading.simulated) {

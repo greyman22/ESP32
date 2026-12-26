@@ -35,6 +35,10 @@ from p1_meter import live_reading as live_p1
 from quarter_archive import csv_data as quarter_archive_csv
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+from Badger2350.Display.emulator_preview import preview_response as badger_preview_response
+from Badger2350.Display.emulator_preview import home_preview_response as badger_home_preview_response
+from Badger2350.Display.emulator_preview import home_live_response as badger_home_live_response
 HOST = "127.0.0.1:8766"
 BTC_URL = "https://api.coinbase.com/v2/prices/BTC-USD/spot"
 SVT_RSS = "https://www.svt.se/nyheter/rss.xml"
@@ -57,6 +61,8 @@ IDE_ROUTES = {
     "/webbtest-ide.bin": "Webbtest",
 }
 FILES = {
+    "/badger2350/screen.png": ("../Badger2350/Firmware/esp32_display/screen.png", "image/png"),
+    "/badger2350/network-preview.png": ("../Badger2350/Display/network-preview.png", "image/png"),
     "/": ("index.html", "text/html; charset=utf-8"),
     "/energi": ("energy/index.html", "text/html; charset=utf-8"),
     "/energi/view.mjs": ("energy/view.mjs", "text/javascript; charset=utf-8"),
@@ -433,6 +439,15 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.headers.get("Host") != HOST:
             self.send_error(403)
+            return
+        if self.path == "/badger2350/home":
+            self.send_data(200, "application/json; charset=utf-8", badger_home_live_response(BOARD_IP))
+            return
+        if self.path == "/badger2350/home-demo":
+            self.send_data(200, "application/json; charset=utf-8", badger_home_preview_response())
+            return
+        if self.path == "/badger2350/live":
+            self.send_data(200, "application/json; charset=utf-8", badger_preview_response(BOARD_IP))
             return
         if self.path.partition("?")[0] == "/api/quarter-archive/csv":
             query = parse_qs(urlsplit(self.path).query)

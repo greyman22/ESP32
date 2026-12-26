@@ -12,6 +12,7 @@ namespace EnergyHistory {
 constexpr int QUARTERS = 100;
 constexpr int DAYS = 10;
 constexpr int OVERVIEW_PAST_DAYS = 3;
+constexpr int OVERVIEW_MONEY_OFFSET = DAYS - 1 - OVERVIEW_PAST_DAYS;
 constexpr int QUARTER_SECONDS = 900;
 constexpr time_t VALID_CLOCK = 1577836800;
 
@@ -34,6 +35,7 @@ struct Money {
   bool hasCost = false;
   bool hasIncome = false;
   bool partial = false;
+  bool estimated = false;
 };
 
 struct View {
@@ -44,7 +46,11 @@ struct View {
   bool estimated = false;
   double batterySoc = NAN;
   double batteryStoredKwh = NAN;
-  Money pastMoney[OVERVIEW_PAST_DAYS];
+  double batteryReserveSoc = NAN;
+  uint16_t batteryCounterDays = 0;
+  uint8_t batteryQuarterSource[QUARTERS] = {};
+  Bin batteryCounters[DAYS];
+  Money pastMoney[DAYS - 1];
 };
 
 inline void clear(View& view) {
@@ -52,11 +58,19 @@ inline void clear(View& view) {
   view.today.count = 0;
   for (auto& bin : view.today.bins) bin = {};
   for (auto& day : view.days) day = {};
+  for (auto& day : view.batteryCounters) day = {};
   view.watts = NAN;
   view.simulated = false;
   view.estimated = false;
   view.batterySoc = view.batteryStoredKwh = NAN;
+  view.batteryReserveSoc = NAN;
+  view.batteryCounterDays = 0;
+  for (auto& source : view.batteryQuarterSource) source = 0;
   for (auto& amount : view.pastMoney) amount = {};
+}
+
+inline const Bin& displayedDay(const View& view, unsigned index) {
+  return view.batteryCounterDays & (1u << index) ? view.batteryCounters[index] : view.days[index];
 }
 
 inline uint32_t midnight(time_t now) {
@@ -295,6 +309,15 @@ inline String json(const View& view, bool separateCoverage) {
   if (view.estimated) body += ",\"estimated\":true";
   if (isfinite(view.batterySoc)) body += ",\"battery_soc\":" + String(view.batterySoc, 1);
   if (isfinite(view.batteryStoredKwh)) body += ",\"battery_stored_kwh\":" + String(view.batteryStoredKwh, 3);
+  if (isfinite(view.batteryReserveSoc)) body += ",\"battery_reserve_soc\":" + String(view.batteryReserveSoc, 1);
+  if (view.batteryCounterDays) body += ",\"battery_counter_days\":" + String(view.batteryCounterDays);
+  bool hasQuarterSources = false;
+  for (const auto source : view.batteryQuarterSource) hasQuarterSources |= source != 0;
+  if (hasQuarterSources) {
+    body += ",\"battery_quarter_source\":\"";
+    for (int i = 0; i < view.today.count; ++i) body += char('0' + view.batteryQuarterSource[i]);
+    body += '"';
+  }
   body += ",\"quarters\":[";
   for (int i = 0; i < view.today.count; ++i) {
     if (i) body += ',';
@@ -303,21 +326,22 @@ inline String json(const View& view, bool separateCoverage) {
   body += "],\"days\":[";
   for (int i = 0; i < DAYS; ++i) {
     if (i) body += ',';
-    writeBin(body, view.days[i], separateCoverage);
+    writeBin(body, displayedDay(view, i), separateCoverage);
   }
   body += ']';
   bool hasHistory = false;
-  for (const auto& amount : view.pastMoney) hasHistory |= amount.hasCost || amount.hasIncome;
+  for (int i = OVERVIEW_MONEY_OFFSET; i < DAYS - 1; ++i)
+    hasHistory |= view.pastMoney[i].hasCost || view.pastMoney[i].hasIncome;
   if (hasHistory) {
     body += R"JSON(,"past_money":[)JSON";
     for (int i = 0; i < OVERVIEW_PAST_DAYS; ++i) {
       if (i) body += ',';
-      const auto& amount = view.pastMoney[i];
+      const auto& amount = view.pastMoney[OVERVIEW_MONEY_OFFSET + i];
       body += '[';
       body += amount.hasCost ? String(amount.cost, 4) : "null";
       body += ',';
       body += amount.hasIncome ? String(amount.income, 4) : "null";
-      body += amount.partial ? ",true]" : ",false]";
+      body += (amount.partial || amount.estimated) ? ",true]" : ",false]";
     }
     body += ']';
   }
@@ -362,6 +386,13 @@ inline bool parse(const char* body, View& view, bool legacySecondMeasured) {
     view.watts = cJSON_IsNumber(watts) && isfinite(watts->valuedouble) ? watts->valuedouble : NAN;
     view.simulated = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "simulated"));
     view.estimated = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "estimated"));
+    const auto* sources = cJSON_GetObjectItemCaseSensitive(root, "battery_quarter_source");
+    if (cJSON_IsString(sources) && strlen(sources->valuestring) == size_t(count)) {
+      for (int i = 0; i < count; ++i) {
+        const char source = sources->valuestring[i];
+        if (source >= '1' && source <= '3') view.batteryQuarterSource[i] = source - '0';
+      }
+    }
     const auto* soc = cJSON_GetObjectItemCaseSensitive(root, "battery_soc");
     const auto* stored = cJSON_GetObjectItemCaseSensitive(root, "battery_stored_kwh");
     if (cJSON_IsNumber(soc) && soc->valuedouble >= 0 && soc->valuedouble <= 100) view.batterySoc = soc->valuedouble;
@@ -376,7 +407,7 @@ inline bool parse(const char* body, View& view, bool legacySecondMeasured) {
         if (!cJSON_IsArray(item) || cJSON_GetArraySize(item) != 3) continue;
         const auto* cost = cJSON_GetArrayItem(item, 0);
         const auto* income = cJSON_GetArrayItem(item, 1);
-        auto& amount = view.pastMoney[i];
+        auto& amount = view.pastMoney[OVERVIEW_MONEY_OFFSET + i];
         amount.hasCost = cJSON_IsNumber(cost) && isfinite(cost->valuedouble);
         amount.hasIncome = cJSON_IsNumber(income) && isfinite(income->valuedouble);
         if (amount.hasCost) amount.cost = cost->valuedouble;

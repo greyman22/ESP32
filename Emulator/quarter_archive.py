@@ -25,6 +25,7 @@ ROW = struct.Struct("<i5I6HI")
 MAGIC = int.from_bytes(b"QAR1", "little")
 MAX_DAY_BYTES = HEADER.size + 100 * ROW.size
 ENERGY = ("grid_import", "grid_export", "solar", "battery_charge", "battery_discharge")
+BATTERY_ESTIMATED_FLAGS = 1 | 4  # Integrated power or an allocated counter interval.
 COLUMNS = ("device", "stamp", "spot_price") + tuple(
     f"{channel}_{unit}" for unit in ("wh", "seconds") for channel in ENERGY
 ) + ("flags",)
@@ -150,7 +151,7 @@ def csv_data(first, last, path=DATABASE):
             ):
                 iso = datetime.fromtimestamp(stamp, timezone.utc).isoformat().replace("+00:00", "Z")
                 spot = f"{price / 100000:.5f}" if price is not None else ""
-                writer.writerow((device, iso, spot, *values, int(bool(flags & 1))))
+                writer.writerow((device, iso, spot, *values, int(bool(flags & BATTERY_ESTIMATED_FLAGS))))
     return stream.getvalue().encode("utf-8-sig")
 
 

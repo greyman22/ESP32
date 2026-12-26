@@ -9,6 +9,7 @@
 #include "modbus_tcp.h"
 #include "quarter_archive.h"
 #include "tax_ledger.h"
+#include "badger_data.h"
 #include <esp_ota_ops.h>
 #include <esp_partition.h>
 
@@ -33,6 +34,7 @@ static EnergyHistory::View gridEnergy;
 static EnergyHistory::View batteryEnergy;
 static SpotPrices::Snapshot spotPrices;
 static EnergyHistory::Recorder solarQuarters;
+static EnergyHistory::Day solarDay;
 uint16_t registers[countRegisters] = {};
 uint16_t transaction = 0;
 uint32_t lastPoll, lastGood;
@@ -104,7 +106,10 @@ String stateName(uint16_t code) {
 
 void snapshotEnergy(bool battery, EnergyHistory::View& view) {
   BatteryMeter::snapshot(emulated, battery, view);
-  if (!emulated) QuarterArchive::attachMoney(view, battery);
+  if (!emulated) {
+    QuarterArchive::fillEnergyDay(view, battery);
+    QuarterArchive::attachMoney(view, battery);
+  }
 }
 
 void setChargingStatus() {
@@ -118,6 +123,30 @@ void setChargingStatus() {
     return;
   }
   server.send(P1Meter::setChargingStatus(status == "on") ? 204 : 503, "text/plain", "");
+}
+
+double solarWatts() {
+  const uint16_t power = reg(40083);
+  const int16_t scale = int16_t(reg(40084));
+  return hasSample && millis() - lastGood < 3 * pollMs && power != 0x8000 && scale >= -10 && scale <= 10
+      ? int16_t(power) * pow(10.0, scale) : NAN;
+}
+
+void showBadgerData() {
+  const auto now = SpotPrices::displayTime();
+  const auto today = EnergyHistory::midnight(now);
+  // Reuse cached readings, and the same price cache/archive as the dashboard.
+  BatteryMeter::snapshot(emulated, true, batteryEnergy);
+  BatteryMeter::snapshot(emulated, false, gridEnergy);
+  if (!emulated) {
+    QuarterArchive::fillEnergyDay(batteryEnergy, true);
+    QuarterArchive::fillEnergyDay(gridEnergy, false);
+  }
+  if (today) QuarterArchive::fillSpotPrices(today, spotPrices);
+  else spotPrices = {};
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json", BadgerData::json(solarWatts(), P1Meter::snapshot(), batteryEnergy,
+      spotPrices, today, now, emulated, SolarHistory::snapshot(), gridEnergy));
 }
 
 void showPage() {
@@ -138,11 +167,7 @@ void showPage() {
     row(page, "Driftstatus", stateName(reg(40107)));
     page += "</table>";
   }
-  const uint16_t power = reg(40083);
-  const int16_t scale = int16_t(reg(40084));
-  const double watts = hasSample && millis() - lastGood < 3 * pollMs &&
-      power != 0x8000 && scale >= -10 && scale <= 10
-      ? int16_t(power) * pow(10.0, scale) : NAN;
+  const double watts = solarWatts();
   const auto bitcoin = DeviceStatus::bitcoinQuote();
   const String release = emulated ? "Testbygge " + String(DeviceStatus::BUILD_ID) : DeviceStatus::releaseSummary();
   const String history = emulated ? "<li>" + String(DeviceStatus::BUILD_ID) + "</li>" : DeviceStatus::releaseHistory();
@@ -153,9 +178,13 @@ void showPage() {
       + "</div><div class=\"month\">"
       + Dashboard::marketChart(bitcoin.closing, BitcoinMarket::DAYS, 30, bitcoin.usd) + "</div>";
   const auto solarEnergy = SolarHistory::snapshot();
+  const auto today = EnergyHistory::midnight(time(nullptr));
+  if (!solarQuarters.copyDay(today, solarDay)) solarDay = {};
+  QuarterArchive::fillSolarDay(today, solarDay);
   snapshotEnergy(false, gridEnergy);
   snapshotEnergy(true, batteryEnergy);
-  SpotPrices::snapshot(spotPrices);
+  if (emulated || !today) SpotPrices::snapshot(spotPrices);
+  else QuarterArchive::fillSpotPrices(today, spotPrices);
   bool forecastPartial = false;
   const char* forecastMissing = "";
   const auto forecast = BatterySchedule::forecastBalance(batteryEnergy, spotPrices, time(nullptr), forecastPartial,
@@ -163,9 +192,9 @@ void showPage() {
   const String dashboard = Dashboard::page(release, history,
       watts, page, Dashboard::wholeNumber(bitcoin.usd), source,
       DeviceStatus::bitcoinStatus(bitcoin, emulated), change, charts,
-      solarEnergy,
+      solarEnergy, solarDay,
       P1Meter::snapshot(), News::snapshot(), gridEnergy, batteryEnergy, spotPrices, !emulated,
-      forecast, forecastPartial, forecastMissing, hasSample && millis() - lastGood < 3 * pollMs,
+      forecast, forecastPartial, forecastMissing,
       BatterySchedule::weatherStatus(time(nullptr)));
   server.sendHeader("Cache-Control", "no-store");
   server.send(200, "text/html; charset=utf-8", dashboard);
@@ -275,6 +304,7 @@ void setup() {
     SolarHistory::load();
     solarQuarters.begin("solar-quarter", false);
     QuarterArchive::begin();
+    CarChargeHistory::begin(QuarterArchive::ready);
     TaxLedger::begin();
   } else {
     setenv("TZ", DeviceStatus::TIME_ZONE, 1);
@@ -319,11 +349,16 @@ void setup() {
   server.on("/api/solar-energy/history", HTTP_GET, showSolarEnergy);
   server.on("/api/grid-energy", HTTP_GET, showEnergyHistory);
   server.on("/api/battery", HTTP_GET, showEnergyHistory);
+  server.on("/api/badger", HTTP_GET, showBadgerData);
   BatterySchedule::routes(server, emulated);
   server.on("/api/build", HTTP_GET, showBuildStatus);
   if (!emulated) {
     server.on("/api/p1-power", HTTP_GET, showPowerTrace);
     server.on("/api/car-charging", HTTP_POST, setChargingStatus);
+    server.on("/api/car-charging", HTTP_GET, [] {
+      server.sendHeader("Cache-Control", "no-store");
+      server.send(200, "text/html; charset=utf-8", Dashboard::carChargeTable());
+    });
     const char* headers[] = {"X-Quarter-Archive", "X-Charging-Control", "X-Battery-Schedule"};
     server.collectHeaders(headers, 3);
     QuarterArchive::routes(server);
@@ -334,7 +369,7 @@ void setup() {
 void loop() {
   static bool online = false;
   if (!emulated) {
-    QuarterArchive::poll(P1Meter::history, solarQuarters, BatteryMeter::history);
+    QuarterArchive::poll(P1Meter::history, solarQuarters);
     TaxLedger::poll();
   }
   if (WiFi.status() != WL_CONNECTED) {

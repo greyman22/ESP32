@@ -17,18 +17,45 @@ struct Indication {
 };
 
 constexpr double MANUAL_WATTS = 2700;  // Approximate step measured during the Kia test.
+constexpr uint32_t MAX_SESSION_SECONDS = 6 * 60 * 60;
 
 class Detector {
  public:
-  Indication setManual(bool on) {
+  Indication setManual(bool on, uint32_t now) {
     pending = {};
     if (!on) active = {};
-    else if (!active.watts) active = {MANUAL_WATTS, 0, true};
+    else if (!active.watts) {
+      active = {MANUAL_WATTS, 0, true};
+      activeSince = now;
+    }
     else active.manual = true;
     return active;
   }
 
+  bool expire(uint32_t now) {
+    if (!active.watts || now - activeSince < MAX_SESSION_SECONDS * 1000) return false;
+    active = {};
+    pending = {};
+    hasPrevious = false;
+    transitionDelay = 0;
+    return true;
+  }
+
+  void restore(Indication indication, const Power& power, uint32_t now, uint32_t elapsedSeconds) {
+    active = indication;
+    activeSince = now - elapsedSeconds * 1000;
+    pending = {};
+    previous = power;
+    previousAt = now;
+    hasPrevious = true;
+  }
+
+  static bool matchesPhasePower(double before, double after) {
+    return fabs(after - before) <= STEP_TOLERANCE;
+  }
+
   Indication observe(const Power& power, uint32_t now, uint32_t maxGap) {
+    transitionDelay = 0;
     if (!hasPrevious || now - previousAt >= maxGap) {
       if (!active.manual) active = {};
       pending = {};
@@ -37,6 +64,8 @@ class Detector {
       if (pending.phase && persists(power, direction)) {
         if (now - pendingAt >= (direction > 0 ? 60000u : 15000u)) {
           active = direction > 0 ? pending : Indication{};
+          if (direction > 0) activeSince = pendingAt;
+          transitionDelay = (now - pendingAt) / 1000;
           pending = {};
         }
       } else {
@@ -50,6 +79,8 @@ class Detector {
     hasPrevious = true;
     return active;
   }
+  uint32_t delaySeconds() const { return transitionDelay; }
+  bool pendingStop() const { return active.watts && pending.phase; }
 
  private:
   // Kia test on 2026-12-16: L1 median 44 W before, 2706 W during, 108 W after.
@@ -86,7 +117,7 @@ class Detector {
   }
 
   bool hasPrevious = false;
-  uint32_t previousAt = 0, pendingAt = 0;
+  uint32_t previousAt = 0, pendingAt = 0, activeSince = 0, transitionDelay = 0;
   Power previous, baseline;
   Indication pending, active;
 };

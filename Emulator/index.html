@@ -1,7 +1,9 @@
 <!doctype html><html lang="sv"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ESP32 · Emulator</title>
-<style>body{font:16px/1.5 system-ui;color:#18323a;background:#f1f5f4;margin:0}main{max-width:1100px;margin:auto;padding:2rem}h1{margin:0 0 1rem}button,select,input{font:inherit;padding:.45rem .7rem;border:1px solid #87999d;border-radius:4px}button{cursor:pointer;background:white}#run{background:#14584d;color:white}section{padding:1rem;background:white;border-radius:8px;min-width:0}article{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:1rem}iframe,pre{box-sizing:border-box;width:100%;height:22rem;border:1px solid #c8d2cf}pre{overflow:auto;white-space:pre-wrap;background:#10292e;color:#b9f4d0;padding:.75rem}iframe{background:white}details{margin:.8rem 0}#build-info{margin:0 0 1rem}.upload-row{display:flex;align-items:center;gap:.6rem;flex-wrap:wrap}#build-log,#upload-log{height:9rem;margin:.5rem 0 0}#upload-progress{width:min(100%,14rem)}label{display:inline-block}small{display:block} @media(max-width:750px){article{grid-template-columns:1fr}main{padding:1rem}}
-@media(min-width:751px){article{grid-template-columns:minmax(0,1fr) minmax(0,1fr) minmax(calc(375px + 2rem),1fr)}}
+<style>body{font:16px/1.5 system-ui;color:#18323a;background:#f1f5f4;margin:0}main{max-width:1432px;margin:auto;padding:2rem}h1{margin:0 0 1rem}button,select,input{font:inherit;padding:.45rem .7rem;border:1px solid #87999d;border-radius:4px}button{cursor:pointer;background:white}#run{background:#14584d;color:white}section{padding:1rem;background:white;border-radius:8px;min-width:0}article{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1rem;align-items:start}iframe,pre{box-sizing:border-box;width:100%;height:22rem;border:1px solid #c8d2cf}pre{overflow:auto;white-space:pre-wrap;background:#10292e;color:#b9f4d0;padding:.75rem}iframe{background:white}details{margin:.8rem 0}#build-info{margin:0 0 1rem}.upload-row{display:flex;align-items:center;gap:.6rem;flex-wrap:wrap}#build-log,#upload-log{height:9rem;margin:.5rem 0 0}#upload-progress{width:min(100%,14rem)}label{display:inline-block}small{display:block} @media(max-width:750px){article{grid-template-columns:1fr}main{padding:1rem}}
+@media(min-width:1200px){article{grid-template-columns:minmax(0,1fr) minmax(calc(375px + 2rem),1fr) minmax(calc(314px + 20px + 2rem),.9fr)}}
+.emulator-stack{display:grid;gap:1rem;min-width:0}
+#badger-canvas{width:314px;height:auto;max-width:100%}
 .physical-viewport{overflow-x:auto}
 #physical{display:block;width:375px;height:667px;border:0;margin-inline:auto}
 #guest.phone-preview{display:block;width:min(100%,375px);height:549px;margin:auto}
@@ -11,6 +13,7 @@
     <button id="open-energy-overview" type="button">Ekonomisk översikt</button>
     <button id="open-energy-schedules" type="button">Prognoser och batterischeman</button>
     <button id="archive-sync" type="button">Ladda ner arkiverade data från kortet</button>
+    <button type="button" onclick="location.hash='badger2350'">Badger 2350</button>
 </nav>
 <small id="archive-status" role="status"></small>
 <pre id="archive-log" style="height:8rem" hidden></pre>
@@ -22,7 +25,7 @@
     <button type="submit">Hämta CSV</button>
   </form>
 </details>
-<label>Projekt <select id="sketch"><option value="">Laddar projekt …</option></select></label> <button id="build" disabled>Bygg (Validera)</button> <button id="run">Starta emulering</button> <button id="stop" disabled>Stoppa</button> <button id="upload" type="button" disabled>Ladda upp via Wi-Fi</button>
+<label>Projekt <select id="sketch"><option value="">Laddar projekt …</option></select></label> <button id="build" disabled>Bygg (Validera)</button> <button id="build-upload" type="button" disabled>Bygg och ladda upp</button> <button id="run">Starta emulering</button> <button id="stop" disabled>Stoppa</button> <button id="upload" type="button" disabled>Ladda upp via Wi-Fi</button>
 <small id="build-availability" role="status" hidden></small>
 <small id="upload-hint"></small>
 <div id="data-options" hidden>
@@ -50,16 +53,81 @@
   <small id="upload-status" role="status"></small>
   <details id="upload-details" hidden><summary>Uppladdningslogg</summary><pre id="upload-log"></pre></details>
 </div>
-<article><section><h2>Emulerat kort</h2><small>Serielogg · UART0 <span id='cpu'></span></small><pre id="log"></pre></section>
-<section><h2>Emulerad webbläsare</h2>
+<article><div class="emulator-stack"><section><h2>Emulerad webbläsare</h2>
 <button id="reload" disabled>Ladda om</button>
 <small id="http-status" role="status">Starta emuleringen för att ansluta.</small>
 <iframe sandbox="allow-popups allow-popups-to-escape-sandbox" id="guest" title="Sidan från den emulerade ESP32:an"></iframe></section>
+<section><h2>Emulerat kort</h2><small>Serielogg · UART0 <span id='cpu'></span></small><pre id="log"></pre></section></div>
 <section><h2>Fysisk webbläsare</h2><a href="http://192.168.1.198/" target="_blank" rel="noopener">Öppna 192.168.1.198 i egen flik</a>
 <small id="board-version" role="status">Läser kortets version.</small>
 <button id="physical-reload" type="button">Ladda om</button>
 <small id="physical-update" role="status">Väntar på uppdatering från kortets webbsida.</small>
-<div class="physical-viewport"><iframe id="physical" sandbox="allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox" title="Det fysiska kortets webbsida" src="http://192.168.1.198/"></iframe></div></section></article></main>
+<div class="physical-viewport"><iframe id="physical" sandbox="allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox" title="Det fysiska kortets webbsida" src="http://192.168.1.198/"></iframe></div></section>
+<section id="badger2350">
+  <h2>Badger 2350</h2>
+  <div class="upload-row"><label for="badger-mode">Vy</label><select id="badger-mode"><option value="home">Husets förbrukning (live)</option><option value="home-demo">Husets förbrukning (simulerad)</option><option value="live">Batteri (live)</option></select><button type="button" id="badger-refresh">Uppdatera</button></div>
+  <small>264 × 176 pixlar · fyra gråskalor</small>
+  <div style="display:inline-block;max-width:100%;margin-top:1rem;padding:10px;background:#282c2d;border-radius:10px;box-sizing:border-box">
+    <canvas id="badger-canvas" width="264" height="176" aria-label="Badger 2350 display: husets förbrukning" role="img" style="display:block;max-width:100%;height:auto;image-rendering:pixelated;background:white"></canvas>
+  </div>
+  <small id="badger-status" role="status">Laddar startsidan …</small>
+</section></article></main>
+<script>
+(() => {
+  const canvas = document.getElementById('badger-canvas');
+  const ctx = canvas.getContext('2d');
+  const status = document.getElementById('badger-status');
+  const refresh = document.getElementById('badger-refresh');
+  const mode = document.getElementById('badger-mode');
+  let activeRequest = null, renderedMode = '';
+  function message(text) {
+    ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, 264, 176);
+    ctx.fillStyle = '#000'; ctx.fillRect(0, 0, 264, 26);
+    ctx.textAlign = 'center'; ctx.font = 'bold 15px monospace';
+    ctx.fillStyle = '#fff'; ctx.fillText('BADGER 2350', 132, 18);
+    ctx.fillStyle = '#000'; ctx.font = '15px monospace'; ctx.fillText(text, 132, 92);
+  }
+  async function updateBadger() {
+    const selected = mode.value;
+    if (activeRequest) activeRequest.abort();
+    const controller = new AbortController(); activeRequest = controller;
+    refresh.disabled = true;
+    if (renderedMode !== selected) message('LADDAR VY');
+    status.textContent = selected === 'home-demo' ? 'Laddar simulerad startsida …' : 'Hämtar värden från ESP32 …';
+    const timeout = setTimeout(() => controller.abort(), 9000);
+    try {
+      const response = await fetch('/badger2350/' + selected, {cache:'no-store', signal:controller.signal});
+      if (response.status === 404) throw new Error('restart');
+      if (!response.ok) throw new Error('http');
+      const data = await response.json();
+      if (activeRequest !== controller) return;
+      if (data.width !== 264 || data.height !== 176 || !Array.isArray(data.rects)) throw new Error('payload');
+      for (const [x,y,w,h,grey] of data.rects) {
+        ctx.fillStyle = `rgb(${grey},${grey},${grey})`; ctx.fillRect(x,y,w,h);
+      }
+      renderedMode = selected;
+      canvas.setAttribute('aria-label', selected === 'home-demo' ? 'Badger 2350: husets förbrukning, simulerade värden' : selected === 'home' ? 'Badger 2350: husets förbrukning, live' : 'Badger 2350: batteri och effekt');
+      const stamp = data.last_success ? new Date(data.last_success*1000).toLocaleTimeString('sv-SE', {timeZone:'Europe/Stockholm'}) : '';
+      if (data.status === 'simulated') status.textContent = 'Förslag på startsida · simulerade värden';
+      else if (data.status === 'ok') status.textContent = `Live från ESP32 · Hämtat ${stamp}`;
+      else if (data.status === 'stale') status.textContent = `ESP32 kunde inte nås · tidigare värden från ${stamp}`;
+      else status.textContent = 'Inga värden från ESP32. Kontrollera att ny ESP32-firmware med /api/badger är installerad.';
+    } catch (error) {
+      if (activeRequest !== controller) return;
+      if (renderedMode !== selected) message('INGA DATA');
+      status.textContent = error.message === 'restart' ? 'Starta om emulatorn med StartEmulator.cmd så att den nya förhandsvisningen laddas.' : 'Kunde inte läsa emulatorns Badger-data. Senaste visning är inte verifierad som aktuell.';
+    } finally {
+      clearTimeout(timeout);
+      if (activeRequest === controller) { activeRequest = null; refresh.disabled = false; }
+    }
+  }
+  message('LADDAR VY');
+  refresh.addEventListener('click', updateBadger);
+  mode.addEventListener('change', updateBadger);
+  updateBadger();
+  setInterval(() => { if (!document.hidden && mode.value !== 'home-demo' && !activeRequest) updateBadger(); }, 300000);
+})();
+</script>
 <script type="module">
 const el=id=>document.getElementById(id);
 el('open-energy-overview').onclick = () => location.assign('/energi');
@@ -67,6 +135,7 @@ el('open-energy-schedules').onclick = () => location.assign('/prognoser');
 const sketches = new Map();
 const picker = el('sketch');
 const buildButton = el('build');
+const buildUploadButton = el('build-upload');
 let currentBuildProject;
 let buildCheck = 0;
 const isSolarEdge = () => sketches.get(picker.value)?.solar === true;
@@ -76,6 +145,7 @@ const uploadStatus = el('upload-status');
 const uploadProgress = el('upload-progress');
 const uploadLog = el('upload-log');
 let selectedBuild, selectedImage, boardImage;
+let awaitingBoardImage;
 let locked = false;
 let boardReachable = false;
 let readingBoard = false;
@@ -105,13 +175,14 @@ function updateUploadButton() {
   el('upload-build-label').hidden = !selectedBuild;
   el('upload-hint').textContent = !isSolarEdge() ? 'Välj SolarEdgeMonitor för Wi-Fi-uppladdning.'
     : matching ? 'Samma bygge körs redan på kortet.'
-    : selectedBuild ? '' : 'Starta emuleringen med det bygge du vill testa och ladda upp.';
+    : selectedBuild ? '' : 'Välj Bygg och ladda upp för att skicka bygget direkt till kortet.';
 }
 
 function updateBuildButton() {
   const project = picker.value;
   const current = Boolean(project && currentBuildProject === project);
   buildButton.disabled = locked || current || !sketches.has(project);
+  buildUploadButton.disabled = locked || !isSolarEdge();
   const hint = el('build-availability');
   hint.hidden = !current;
   hint.textContent = current ? 'Ett aktuellt bygge finns. Välj Starta emulering.' : '';
@@ -148,6 +219,11 @@ async function refreshBoard() {
     }
     boardReachable = true;
     boardImage = card.digest;
+    if (awaitingBoardImage && boardImage === awaitingBoardImage) {
+      awaitingBoardImage = undefined;
+      uploadStatus.textContent = 'Uppladdningen är klar. Kortet kör det nya bygget.'
+        + (card.installed ? ' Installerad ' + card.installed + '.' : '');
+    }
     const version = card.version ? 'Bygge ' + card.version : 'Bygg-ID saknas i kortets firmware';
     label.textContent = version + (card.installed ? ' · Installerad ' + card.installed : ' · Installationstid saknas');
   } catch {
@@ -241,7 +317,7 @@ async function streamAction(path, type, value, onLine) {
     pending = lines.pop();
     for (const line of lines) {
       const event = JSON.parse(line);
-      if ('exit' in event) return event.exit;
+      if ('exit' in event) return event;
       onLine(event.line);
     }
   }
@@ -261,7 +337,7 @@ archiveSync.addEventListener('click', async () => {
   archiveLog.textContent = '';
   archiveLog.hidden = false;
   try {
-    const exit = await streamAction('/api/quarter-archive/sync', {'X-Quarter-Archive':'sync'}, '',
+    const {exit} = await streamAction('/api/quarter-archive/sync', {'X-Quarter-Archive':'sync'}, '',
       line => appendLog(archiveLog, line));
     archiveStatus.textContent = exit === 0 ? 'Överföringen är klar.' : 'Överföringen avslutades med fel. Se loggen.';
   } catch (error) {
@@ -300,13 +376,22 @@ upload.onclick = async () => {
   const buildId = selectedBuild;
   if (upload.disabled || !buildId || !confirm('Ladda upp bygg-ID ' + buildId.slice(0,12) + ' till 192.168.1.198? Kortet startas om.')) return;
   busy(true);
+  try {
+    await uploadBuild(buildId, selectedImage);
+  } finally {
+    busy(false);
+  }
+};
+
+async function uploadBuild(buildId, image) {
+  awaitingBoardImage = undefined;
   uploadLog.textContent = '';
   uploadProgress.value = 0;
   uploadProgress.hidden = false;
   el('upload-details').hidden = false;
   uploadStatus.textContent = 'Startar Wi-Fi-uppladdningen.';
   try {
-    const exit = await streamAction('/deploy/ide', {'X-Emulator-Deploy':'wifi'}, buildId, line => {
+    const {exit} = await streamAction('/deploy/ide', {'X-Emulator-Deploy':'wifi'}, buildId, line => {
       appendLog(uploadLog, line);
       const percentage = /([0-9]{1,3})%/.exec(line);
       if (percentage) {
@@ -316,7 +401,10 @@ upload.onclick = async () => {
     });
     if (exit === 0) {
       uploadProgress.value = 100;
-      uploadStatus.textContent = 'Uppladdningen är klar. Läser kortets version efter omstarten.';
+      awaitingBoardImage = image;
+      uploadStatus.textContent = image
+        ? 'Uppladdningen är klar. Väntar på kortets versionsbekräftelse efter omstarten.'
+        : 'Uppladdningen är klar. Kortet startas om.';
       setTimeout(refreshBoard, 2500);
     } else {
       uploadStatus.textContent = 'Uppladdningen misslyckades. Se uppladdningsloggen.';
@@ -324,17 +412,31 @@ upload.onclick = async () => {
     }
   } catch (error) {
     uploadStatus.textContent = error.message || 'Kunde inte nå Wi-Fi-uppladdaren.';
-  } finally {
-    busy(false);
   }
-};
+}
 
-buildButton.onclick = async () => {
+buildButton.onclick = () => buildProject(false);
+buildUploadButton.onclick = () => buildProject(true);
+
+async function buildProject(prepareUpload) {
   const project = sketches.get(picker.value);
-  if (!project || buildButton.disabled) return;
+  const button = prepareUpload ? buildUploadButton : buildButton;
+  if (!project || button.disabled) return;
+  if (prepareUpload && !confirm('Bygg SolarEdgeMonitor och ladda upp till 192.168.1.198? Kortet startas om vid uppladdningen.')) return;
   stop();
   clearSelectedBuild();
   busy(true);
+  el('status').textContent = prepareUpload ? 'Bygger för Wi-Fi-uppladdning.' : 'Validerar bygget.';
+  try {
+    const build = await buildFirmware(project, prepareUpload);
+    if (prepareUpload && build) await uploadBuild(build.buildId, build.image);
+  } finally {
+    busy(false);
+    refreshBuildStatus();
+  }
+}
+
+async function buildFirmware(project, prepareUpload) {
   const progress = el('build-progress');
   const status = el('build-status');
   const activity = el('build-activity');
@@ -357,9 +459,13 @@ buildButton.onclick = async () => {
   updateTimer();
   const timer = setInterval(updateTimer, 1000);
   try {
-    const exit = await streamAction('/build/ide', {'X-Emulator-Build':'arduino'}, project.name, line => {
+    let firmware;
+    const {exit} = await streamAction('/build/ide', {'X-Emulator-Build':'arduino'}, project.name, line => {
       appendLog(log, line);
-      if (line.startsWith('Källfiler: ')) {
+      const artifact = /^OTA-firmware: ([0-9a-f]{64}) ([0-9a-f]{64}|-)$/.exec(line);
+      if (artifact) {
+        firmware = {buildId:artifact[1], image:artifact[2] === '-' ? undefined : artifact[2]};
+      } else if (line.startsWith('Källfiler: ')) {
         sourceNote.textContent = line;
         sourceNote.hidden = false;
       } else if (/^(Tillagd|Ändrad|Borttagen): /.test(line)) {
@@ -373,24 +479,28 @@ buildButton.onclick = async () => {
       }
     });
     if (exit !== 0) throw new Error('Bygget misslyckades. Se byggloggen.');
+    if (prepareUpload && !firmware) {
+      throw new Error('Bygg-ID saknas. Ingen uppladdning startades.');
+    }
     currentBuildProject = project.name;
     status.textContent = 'Bygget är klart.';
-    el('status').textContent = 'Starta emuleringen för att testa det färdiga bygget.';
+    el('status').textContent = prepareUpload ? '' : 'Starta emuleringen för att testa det färdiga bygget.';
+    return firmware;
   } catch (error) {
     status.textContent = error.message;
+    el('status').textContent = prepareUpload ? 'Ingen uppladdning startades.' : 'Bygget avbröts.';
     el('build-details').open = true;
   } finally {
     clearInterval(timer);
     progress.hidden = true;
     activity.hidden = true;
-    busy(false);
-    refreshBuildStatus();
   }
-};
+}
 
 function clearSelectedBuild() {
   selectedBuild = undefined;
   selectedImage = undefined;
+  awaitingBoardImage = undefined;
   uploadStatus.textContent = '';
   uploadProgress.hidden = true;
   el('upload-details').hidden = true;

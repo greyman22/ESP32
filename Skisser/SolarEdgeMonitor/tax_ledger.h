@@ -145,7 +145,8 @@ inline bool storeDay(uint32_t start) {
     QuarterArchive::Row raw = {};
     if (validSource && source.read(reinterpret_cast<uint8_t*>(&raw), sizeof(raw)) == sizeof(raw) &&
         raw.checksum == QuarterArchive::checksum(raw)) {
-      e.flags = raw.flags & 1;
+      e.flags = raw.flags & QuarterArchive::BATTERY_POWER;
+      if ((raw.flags & QuarterArchive::BATTERY_ALLOCATION) && (raw.wh[3] || raw.wh[4])) e.flags |= 2;
       for (unsigned channel = 0; channel < 5; ++channel) {
         if (raw.wh[channel] >= MISSING) e.flags |= 2;
         e.wh[channel] = min(raw.wh[channel], uint32_t(MISSING));

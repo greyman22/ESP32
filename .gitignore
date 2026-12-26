@@ -7,6 +7,9 @@
 
 # Lokal konfiguration
 wifi_local.h
+wifi_local.py
+secrets.py
+ota-losenord.txt
 ota_ide_config.h
 ota_config.h
 /Verktyg/

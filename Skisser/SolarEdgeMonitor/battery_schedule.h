@@ -15,27 +15,32 @@ constexpr uint16_t SCHEDULE = 47255, MODE = 47086;
 constexpr uint8_t UNIT = 1;
 constexpr char WEATHER_NAMESPACE[] = "fc-weather";
 static_assert(sizeof(WEATHER_NAMESPACE) <= 16, "Weather cache namespace must fit in NVS");
-enum Result { None, Queued, Active, Unverified, Failed, Full, Changed, Restored, StorageError, WrongMode, Offline };
-static const char* const messages[] = {"", "Skriver och kontrollerar schemat …",
+enum Result { None, Queued, Active, Unverified, Failed, Full, Changed, Restored, StorageError, WrongMode, Offline,
+              WaitingForToday };
+static const char* const messages[] = {"", "Schemat är valt. Kortet försöker lägga in det från kl. 23:50.",
     "Schemat för valt dygn är verifierat i dongeln.", "Skrivningen kunde ännu inte verifieras. Kortet läser om.",
-    "Dongeln behöll föregående schema.", "Förslaget ryms inte tillsammans med veckans övriga schema.",
+    "Dongeln behöll föregående schema.", "Förslaget ryms inte i dongelns 14 schemarader.",
     "Schemat har ändrats från annat håll.", "Veckoschemat är återställt.",
     "Kortet kunde inte spara återställningsinformationen.", "Växelriktaren behöver vara i driftläge Tidsschema (Huawei LUNA).",
-    "Kortet kunde inte läsa schemat från dongeln. Försök igen."};
+    "Kortet kunde inte läsa schemat från dongeln. Försök igen.",
+    "Väntar med schemabytet tills dagens sista period är slut."};
 
 struct Saved {
   uint32_t day = 0;
   Block base;
   Block before;
   Block written;
+  uint32_t previousDay = 0;
 };
 struct View {
-  Plan current, optimized, requested;
-  uint32_t optimizedDay = 0, requestedDay = 0, activeDay = 0;
+  Plan current, optimized;
+  uint32_t optimizedDay = 0, activeDay = 0;
   uint32_t currentAt = 0, scheduleAt = 0, modeAt = 0;
-  bool available = false, tou = false, refresh = false, optimize = false, calculating = false, forecastFailed = false;
+  bool available = false, tou = false, refresh = false, optimize = false, calculating = false;
+  const char* forecastError = nullptr;
   uint32_t optimizedAt = 0;
   bool optimizedStored = false;
+  bool applying = false;
   Result result = None;
 };
 struct DemandForecast {
@@ -54,9 +59,14 @@ struct Automatic {
   uint32_t day = 0;
   Plan plan;
 };
+struct Pending {
+  uint32_t day = 0;
+  Plan plan;
+};
 static View view;
 static DemandForecast demand;
 static Automatic automatic;
+static Pending manual;
 static const char* automaticMessage = "";
 static SemaphoreHandle_t mutex = nullptr;
 static bool simulated = false;
@@ -115,16 +125,39 @@ inline bool load() {
   Preferences settings;
   if (!settings.begin("bat-schedule")) return false;
   const auto size = settings.getBytesLength("schedule");
-  const bool ok = !size || (size == sizeof(saved) && settings.getBytes("schedule", &saved, sizeof(saved)) == size);
+  // The earlier format ends immediately after written.
+  constexpr auto legacySize = offsetof(Saved, previousDay);
+  const bool ok = !size || ((size == sizeof(saved) || size == legacySize) &&
+      settings.getBytes("schedule", &saved, size) == size);
   settings.end();
   return ok;
+}
+
+// Call while holding mutex.
+inline bool storeManual(const Pending& update) {
+  Preferences settings;
+  if (!settings.begin("bat-schedule")) return false;
+  const bool ok = settings.putBytes("manual", &update, sizeof(update)) == sizeof(update);
+  settings.end();
+  if (ok) manual = update;
+  return ok;
+}
+
+inline void loadManual() {
+  Preferences settings;
+  if (!settings.begin("bat-schedule", true)) return;
+  Pending record;
+  if (settings.getBytesLength("manual") == sizeof(record) &&
+      settings.getBytes("manual", &record, sizeof(record)) == sizeof(record) &&
+      record.plan.count <= LIMIT) manual = record;
+  settings.end();
 }
 
 // Call while holding mutex. An empty pending day keeps the daily switch enabled.
 inline bool storeAutomatic(const Automatic& update) {
   Preferences settings;
   if (!settings.begin("bat-schedule")) return false;
-  const bool ok = settings.putBytes("automatic", &update, sizeof(update)) == sizeof(update);
+  const bool ok = settings.putBytes("automatic-v2", &update, sizeof(update)) == sizeof(update);
   settings.end();
   if (ok) automatic = update;
   return ok;
@@ -134,9 +167,12 @@ inline void loadAutomatic() {
   Preferences settings;
   Automatic record;
   if (!settings.begin("bat-schedule", true)) return;
-  if (settings.getBytesLength("automatic") == sizeof(record) &&
-      settings.getBytes("automatic", &record, sizeof(record)) == sizeof(record) &&
+  if (settings.getBytesLength("automatic-v2") == sizeof(record) &&
+      settings.getBytes("automatic-v2", &record, sizeof(record)) == sizeof(record) &&
       record.plan.count <= LIMIT) automatic = record;
+  else if (settings.getBytesLength("automatic") == sizeof(record) &&
+      settings.getBytes("automatic", &record, sizeof(record)) == sizeof(record))
+    automatic.enabled = record.enabled;
   settings.end();
 }
 
@@ -168,6 +204,7 @@ inline bool parseWeather(const cJSON* hourly, uint32_t day, WeatherForecast& res
 inline bool weather(WiFiClientSecure& secure, uint32_t day, WeatherForecast& result) {
   static WeatherForecast cache[2];
   static uint32_t lastAttempt = 0;
+  static time_t archivedHour = 0;
   auto& previous = cache[EnergyHistory::dayNumber(day) % 2];
   const auto now = time(nullptr);
   if (previous.start != day) {
@@ -185,7 +222,7 @@ inline bool weather(WiFiClientSecure& secure, uint32_t day, WeatherForecast& res
     SpotPrices::PriceBody body;
     bool received = false;
     if (WiFi.status() == WL_CONNECTED &&
-        http.begin(secure, "https://api.open-meteo.com/v1/forecast?latitude=59.52&longitude=17.96&hourly=temperature_2m,shortwave_radiation&timeformat=unixtime&timezone=GMT&forecast_days=3")) {
+        http.begin(secure, "https://api.open-meteo.com/v1/forecast?latitude=59.52&longitude=17.96&hourly=temperature_2m,shortwave_radiation&timeformat=unixtime&timezone=GMT&past_days=4&forecast_days=3")) {
       received = http.GET() == HTTP_CODE_OK && http.writeToStream(&body) > 0;
       http.end();
     }
@@ -193,6 +230,10 @@ inline bool weather(WiFiClientSecure& secure, uint32_t day, WeatherForecast& res
     if (received) {
       auto* root = cJSON_ParseWithOpts(body.text.c_str(), nullptr, true);
       const auto* hourly = cJSON_GetObjectItemCaseSensitive(root, "hourly");
+      if (hourly && archivedHour != now / 3600) {
+        QuarterArchive::archiveTemperatures(hourly, now);
+        archivedHour = now / 3600;
+      }
       const auto today = EnergyHistory::midnight(now);
       if (today) {
         const uint32_t dates[] = {today, EnergyHistory::nextMidnight(today)};
@@ -211,32 +252,15 @@ inline bool weather(WiFiClientSecure& secure, uint32_t day, WeatherForecast& res
   return true;
 }
 
-inline unsigned availablePeriods(uint32_t day) {
-  Block base;
-  if (saved.day) base = saved.base;
-  else {
-    xSemaphoreTake(BatteryMeter::dongleLock, portMAX_DELAY);
-    const bool received = read(base);
-    xSemaphoreGive(BatteryMeter::dongleLock);
-    if (!received) return 0;
-  }
-  const time_t stamp = day;
-  tm local;
-  Plan plan;
-  if (!localtime_r(&stamp, &local) || !decode(base, plan)) return 0;
-  unsigned remaining = LIMIT;
-  for (unsigned i = 0; i < plan.count; ++i) {
-    if (plan.rows[i].days & ~(1u << local.tm_wday)) --remaining;
-  }
-  return remaining;
-}
-
 inline void estimateLoad(uint32_t day, float (&load)[SLOTS]) {
   constexpr unsigned HISTORY_DAYS = 7;
   std::fill_n(load, SLOTS, NAN);
   if (!QuarterArchive::ready) return;
   float samples[SLOTS][HISTORY_DAYS];
   uint8_t counts[SLOTS] = {};
+  static CarChargeHistory::Journal car;
+  bool storageError;
+  CarChargeHistory::snapshot(car, storageError);
   // Read completed days only. Use the same local quarter of day on each date.
   for (unsigned lookback = 2; lookback < 2 + HISTORY_DAYS; ++lookback) {
     const auto start = QuarterArchive::cutoff(day, 0, lookback);
@@ -248,18 +272,20 @@ inline void estimateLoad(uint32_t day, float (&load)[SLOTS]) {
       QuarterArchive::Row row;
       if (file.read(reinterpret_cast<uint8_t*>(&row), sizeof(row)) != sizeof(row)) break;
       if (QuarterArchive::checksum(row) != row.checksum) continue;
+      if ((row.flags & QuarterArchive::BATTERY_ALLOCATION) && (row.wh[3] || row.wh[4])) continue;
       bool complete = true;
       for (auto seconds : row.seconds) complete &= seconds == EnergyHistory::QUARTER_SECONDS;
       if (!complete) continue;
-      const int64_t houseWh = int64_t(row.wh[0]) - row.wh[1] + row.wh[2] - row.wh[3] + row.wh[4];
+      const auto quarter = start + i * QUARTER_SECONDS;
+      bool partial;
+      const auto carWh = CarChargeHistory::dayWh(car, quarter, quarter + QUARTER_SECONDS, partial);
+      const double houseWh = int64_t(row.wh[0]) - row.wh[1] + row.wh[2] - row.wh[3] + row.wh[4] - carWh;
       if (houseWh >= 0) samples[i][counts[i]++] = houseWh / 1000.f;
     }
   }
   for (unsigned i = 0; i < SLOTS; ++i) {
     if (counts[i] < 3) continue;
-    const unsigned middle = counts[i] / 2;
-    std::sort(samples[i], samples[i] + counts[i]);
-    load[i] = (samples[i][middle] + samples[i][(counts[i] - 1) / 2]) / 2;
+    load[i] = conservativeLoad(samples[i], counts[i]);
   }
 }
 
@@ -272,17 +298,18 @@ inline void configureSecure(WiFiClientSecure& secure) {
 #endif
 }
 
-inline bool optimizeTomorrow(uint32_t day, Plan& plan, PlanSource& source) {
-  if (!day || EnergyHistory::nextMidnight(day) - day != 86400) return false;
-  const unsigned limit = availablePeriods(day);
-  if (!limit) return false;
+inline const char* optimizeTomorrow(uint32_t day, Plan& plan, PlanSource& source) {
+  if (!day) return "Kortet väntar på rätt datum.";
+  if (EnergyHistory::nextMidnight(day) - day != 86400) return "Optimeringen stöder ännu inte dygn med tidsomställning.";
+  constexpr unsigned limit = LIMIT;
   WiFiClientSecure secure;
   configureSecure(secure);
   SpotPrices::Snapshot prices = {};
   prices.start = day;
   SpotPrices::poll(secure, false, &prices);
   WeatherForecast meteo;
-  if (prices.count != SLOTS || !weather(secure, day, meteo)) return false;
+  if (prices.count != SLOTS) return "Morgondagens kvartspriser saknas eller är ofullständiga.";
+  if (!weather(secure, day, meteo)) return "Morgondagens väderprognos är inte tillgänglig.";
   float radiation[SLOTS], temperature[SLOTS], load[SLOTS];
   for (unsigned i = 0; i < SLOTS; ++i) {
     radiation[i] = meteo.radiation[i / 4];
@@ -297,14 +324,15 @@ inline bool optimizeTomorrow(uint32_t day, Plan& plan, PlanSource& source) {
   if (!trace) trace = static_cast<uint8_t*>(malloc(traceSize));
   auto* values = static_cast<float*>(ps_malloc(valueSize));
   if (!values) values = static_cast<float*>(malloc(valueSize));
-  const bool ok = BatteryPlan::optimize(prices.prices, radiation, temperature, load, trace, values, limit, plan);
+  const char* error = !trace || !values ? "För lite ledigt minne för optimeringen." :
+      BatteryPlan::optimize(prices.prices, radiation, temperature, load, trace, values, limit, plan)
+          ? nullptr : "Beräkningen av batterischemat misslyckades.";
   free(values);
   free(trace);
-  return ok;
+  return error;
 }
 
 inline bool forecastToday(uint32_t today, DemandForecast& result) {
-  if (EnergyHistory::nextMidnight(today) - today != SLOTS * QUARTER_SECONDS) return false;
   WiFiClientSecure secure;
   configureSecure(secure);
   WeatherForecast meteo;
@@ -359,8 +387,8 @@ inline double forecastBalance(const EnergyHistory::View& battery, const SpotPric
   if (!modeValid) return NAN;
   missing = "kräver tidsschema";
   if (!tou) return NAN;
-  const auto measured = SpotPrices::value(battery, prices);
-  partial = measured.partial;
+  const auto measured = SpotPrices::batteryValue(battery, prices, now);
+  partial = measured.partial || measured.estimated;
   const unsigned elapsed = now - today;
   for (unsigned i = 0; i < SLOTS && i * QUARTER_SECONDS < elapsed; ++i) {
     const unsigned seconds = std::min(unsigned(QUARTER_SECONDS), elapsed - i * QUARTER_SECONDS);
@@ -369,11 +397,12 @@ inline double forecastBalance(const EnergyHistory::View& battery, const SpotPric
   }
   const float stored = battery.batteryStoredKwh;
   const float capacity = battery.batterySoc > 0 ? stored * 100 / battery.batterySoc : 20.7f;
+  const float reserve = capacity * (isfinite(battery.batteryReserveSoc) ? battery.batteryReserveSoc : 5.0) / 100;
   const auto weatherStatus = weatherState(forecast, today, now);
   const float* net = weatherStatus != ForecastData::Missing ? forecast.net : nullptr;
   partial |= weatherStatus == ForecastData::Stored || SpotPrices::state(prices, now) == ForecastData::Stored;
   const auto remaining = remainingNet(current, 1u << local.tm_wday, elapsed, stored,
-                                      std::max(capacity, stored), net, prices.prices);
+                                      std::max(capacity, stored), net, prices.prices, reserve);
   missing = net ? "saknar spotpriser" : "saknar väderdata";
   return measured.income - measured.cost + remaining;
 }
@@ -395,19 +424,39 @@ inline Result reconcile(Block& current, uint32_t today) {
     verifyWrite = false;
     if (equal(current, saved.base)) return persist({}) ? Failed : StorageError;
     auto old = saved;
+    if (saved.previousDay) old.day = saved.previousDay;
+    old.previousDay = 0;
     old.before = old.written = current;
     return persist(old) ? Failed : StorageError;
   }
   return persist({}) ? Changed : StorageError;
 }
 
-inline bool allowedDate(uint32_t day, bool automaticRun) {
-  return day == tomorrow() || (automaticRun && day == EnergyHistory::midnight(time(nullptr)));
+constexpr bool due(uint32_t day, uint32_t today, uint32_t nextDay, time_t now) {
+  return day && (day == today || (day == nextDay && now >= time_t(nextDay) - HANDOVER_MINUTES * 60));
 }
 
-inline Result activate(const Plan& plan, uint32_t day, Block& current, bool automaticRun = false) {
+inline bool hasRemainingPeriod(const Plan& current, const tm& local) {
+  const auto weekday = 1u << local.tm_wday;
+  const unsigned minute = local.tm_hour * 60 + local.tm_min;
+  for (unsigned i = 0; i < current.count; ++i) {
+    const auto& row = current.rows[i];
+    if ((row.days & weekday) && row.end >= minute) return true;
+  }
+  return false;
+}
+
+inline bool dailyBlock(const Plan& plan, uint32_t day, Block& block) {
+  tm local;
+  const time_t stamp = day;
+  return localtime_r(&stamp, &local) && forDay({}, plan, 1u << local.tm_wday, block);
+}
+
+inline Result activate(const Plan& plan, uint32_t day, Block& current) {
   if (!storageReady) return StorageError;
-  if (!allowedDate(day, automaticRun) || (saved.day && saved.day != day)) return Changed;
+  const auto today = EnergyHistory::midnight(time(nullptr));
+  if (!due(day, today, tomorrow(), time(nullptr))) return Changed;
+  if (verifyWrite) return Unverified;
   uint16_t mode;
   if (!readMode(mode)) return Offline;
   if (mode != 5) return WrongMode;
@@ -417,16 +466,17 @@ inline Result activate(const Plan& plan, uint32_t day, Block& current, bool auto
   next.day = day;
   next.base = saved.day ? saved.base : current;
   next.before = current;
-  tm local;
-  const time_t stamp = day;
-  if (!localtime_r(&stamp, &local)) return Changed;
-  if (!forDay(next.base, plan, 1u << local.tm_wday, next.written)) return Full;
-  if (!allowedDate(day, automaticRun)) return Changed;
-  if (automaticRun) {
-    xSemaphoreTake(mutex, portMAX_DELAY);
-    const bool run = automatic.enabled && automatic.day == day && !view.requestedDay;
-    xSemaphoreGive(mutex);
-    if (!run) return None;
+  next.previousDay = saved.day;
+  if (!dailyBlock(plan, day, next.written)) return Full;
+  if (saved.day == day && equal(current, next.written)) return Active;
+  const auto now = time(nullptr);
+  const auto currentDay = EnergyHistory::midnight(now);
+  if (!due(day, currentDay, EnergyHistory::nextMidnight(currentDay), now)) return Changed;
+  if (day != currentDay) {
+    tm local;
+    Plan running;
+    if (!localtime_r(&now, &local) || !decode(current, running)) return Changed;
+    if (hasRemainingPeriod(running, local)) return WaitingForToday;
   }
   if (!persist(next)) return StorageError;
   verifyWrite = true;
@@ -435,93 +485,83 @@ inline Result activate(const Plan& plan, uint32_t day, Block& current, bool auto
   return reconcile(current, EnergyHistory::midnight(time(nullptr)));
 }
 
-enum class AutomaticAction { Wait, Clear, Apply, Prepare };
-
-inline AutomaticAction automaticAction(uint32_t today, uint32_t nextDay, uint32_t pending,
-                                       uint32_t active, bool verify, int hour) {
-  if (pending) {
-    if (pending < today || (pending == active && !verify)) return AutomaticAction::Clear;
-    if (!active && (pending == today || pending == nextDay)) return AutomaticAction::Apply;
-    return AutomaticAction::Wait;
+inline void servicePending(uint32_t today, uint32_t nextDay) {
+  static uint32_t lastAttempt = 0;
+  static uint32_t lastAttemptDay = 0;
+  if (!storageReady || verifyWrite) return;
+  xSemaphoreTake(mutex, portMAX_DELAY);
+  if (manual.day && manual.day < today) storeManual({});
+  if (automatic.day && (automatic.day < today || automatic.day == saved.day)) {
+    Automatic cleared;
+    cleared.enabled = automatic.enabled;
+    storeAutomatic(cleared);
   }
-  if (hour >= 21 && active != nextDay) return AutomaticAction::Prepare;
-  return AutomaticAction::Wait;
+  const auto now = time(nullptr);
+  const bool chosenManually = due(manual.day, today, nextDay, now);
+  Pending selected = manual;
+  if (!chosenManually && automatic.enabled && automatic.day != saved.day && manual.day != automatic.day) {
+    selected.day = automatic.day;
+    selected.plan = automatic.plan;
+  }
+  const bool retry = lastAttemptDay != today || !lastAttempt || millis() - lastAttempt >= 30000;
+  const bool apply = retry && due(selected.day, today, nextDay, now);
+  view.applying = apply;
+  xSemaphoreGive(mutex);
+  if (!apply) return;
+
+  lastAttempt = millis();
+  lastAttemptDay = today;
+  Block current;
+  xSemaphoreTake(BatteryMeter::dongleLock, portMAX_DELAY);
+  const Result result = activate(selected.plan, selected.day, current);
+  xSemaphoreGive(BatteryMeter::dongleLock);
+  Plan parsed;
+  const bool valid = result == Active && decode(current, parsed);
+  xSemaphoreTake(mutex, portMAX_DELAY);
+  view.applying = false;
+  view.result = result;
+  if (!chosenManually) automaticMessage = messages[result];
+  if (valid) {
+    lastAttempt = 0;
+    if (chosenManually && !storeManual({})) view.result = StorageError;
+    view.current = parsed;
+    view.available = view.tou = true;
+    view.currentAt = view.scheduleAt = view.modeAt = millis();
+    view.activeDay = saved.day;
+  } else if (result == Unverified) {
+    view.scheduleAt = 0;
+  }
+  xSemaphoreGive(mutex);
 }
 
-inline void serviceAutomatic(uint32_t today, uint32_t nextDay) {
-  constexpr uint32_t RETRY_MS = 300000;
+inline void serviceAutomatic(uint32_t nextDay) {
   static uint32_t lastAttempt = 0;
   static uint32_t attemptedDay = 0;
+  if (!storageReady || saved.day == nextDay ||
+      time(nullptr) < time_t(nextDay) - 3 * 3600) return;
   xSemaphoreTake(mutex, portMAX_DELAY);
-  const Automatic pending = automatic;
-  const bool manual = view.requestedDay != 0;
+  const bool prepare = automatic.enabled && automatic.day != nextDay && manual.day != nextDay;
   xSemaphoreGive(mutex);
-  if (!storageReady || !pending.enabled || manual) return;
-  const time_t stamp = time(nullptr);
-  tm local;
-  if (!localtime_r(&stamp, &local)) return;
-  const auto action = automaticAction(today, nextDay, pending.day, saved.day, verifyWrite, local.tm_hour);
-
-  if (action == AutomaticAction::Wait) return;
-  const auto target = pending.day ? pending.day : nextDay;
-  if (lastAttempt && attemptedDay == target && millis() - lastAttempt < RETRY_MS) return;
+  if (!prepare || (lastAttempt && attemptedDay == nextDay && millis() - lastAttempt < 300000)) return;
   lastAttempt = millis();
-  attemptedDay = target;
-
-  if (action == AutomaticAction::Clear) {
-    xSemaphoreTake(mutex, portMAX_DELAY);
-    if (automatic.enabled && automatic.day == pending.day) {
-      Automatic cleared;
-      cleared.enabled = true;
-      if (storeAutomatic(cleared)) {
-        automaticMessage = pending.day == saved.day ? "Schemat är sparat." : "";
-        lastAttempt = 0;
-      } else automaticMessage = messages[StorageError];
-    }
-    xSemaphoreGive(mutex);
-    return;
-  }
-
-  if (action == AutomaticAction::Apply) {
-    Block current;
-    xSemaphoreTake(BatteryMeter::dongleLock, portMAX_DELAY);
-    const Result result = activate(pending.plan, pending.day, current, true);
-    xSemaphoreGive(BatteryMeter::dongleLock);
-    if (result == None) return;
-    Plan parsed;
-    const bool valid = result == Active && decode(current, parsed);
-    xSemaphoreTake(mutex, portMAX_DELAY);
-    if (automatic.enabled && automatic.day == pending.day) automaticMessage = messages[result];
-    if (valid) {
-      lastAttempt = 0;
-      view.current = parsed;
-      view.available = view.tou = true;
-      view.currentAt = view.scheduleAt = view.modeAt = millis();
-      view.activeDay = saved.day;
-    } else if (result == Unverified) {
-      view.scheduleAt = 0;
-    }
-    xSemaphoreGive(mutex);
-    return;
-  }
-
+  attemptedDay = nextDay;
   Plan plan;
   PlanSource source;
-  const bool ok = optimizeTomorrow(nextDay, plan, source);
+  const char* error = optimizeTomorrow(nextDay, plan, source);
   xSemaphoreTake(mutex, portMAX_DELAY);
-  if (automatic.enabled && !view.requestedDay && nextDay == tomorrow()) {
+  if (automatic.enabled && manual.day != nextDay && nextDay == tomorrow()) {
     Automatic update;
     update.enabled = true;
     update.day = nextDay;
     update.plan = plan;
-    if (!ok) automaticMessage = "Morgondagens schema kunde inte beräknas. Försöker igen.";
+    if (error) automaticMessage = error;
     else if (!storeAutomatic(update)) automaticMessage = messages[StorageError];
     else {
       view.optimized = plan;
       view.optimizedDay = nextDay;
       view.optimizedAt = source.receivedAt;
       view.optimizedStored = source.stored;
-      view.forecastFailed = false;
+      view.forecastError = nullptr;
       automaticMessage = "";
       lastAttempt = 0;
     }
@@ -533,6 +573,7 @@ inline void task(void*) {
   storageReady = load();
   xSemaphoreTake(mutex, portMAX_DELAY);
   loadAutomatic();
+  loadManual();
   xSemaphoreGive(mutex);
   verifyWrite = saved.day != 0;
   uint32_t lastMaintenance = millis() - 15000;
@@ -543,51 +584,39 @@ inline void task(void*) {
     const auto day = tomorrow();
     if (!day || WiFi.status() != WL_CONNECTED) continue;
     xSemaphoreTake(mutex, portMAX_DELAY);
-    const auto requestedDay = view.requestedDay;
-    const Plan requested = view.requested;
     const bool refresh = view.refresh || !lastSchedule || millis() - lastSchedule >= 300000;
     const bool optimize = view.optimize;
     view.refresh = view.optimize = false;
     xSemaphoreGive(mutex);
     const auto today = EnergyHistory::midnight(time(nullptr));
+    servicePending(today, day);
     const bool maintenance = saved.day && (verifyWrite || today >= EnergyHistory::nextMidnight(saved.day)) &&
         millis() - lastMaintenance >= 15000;
-    if (requestedDay || refresh || maintenance) {
+    if (refresh || maintenance) {
       Block current;
       Plan parsed;
       xSemaphoreTake(BatteryMeter::dongleLock, portMAX_DELAY);
       Result result = None;
-      bool available = false;
-      if (requestedDay) {
-        result = activate(requested, requestedDay, current);
-        available = result == Active;
-      } else {
-        available = read(current);
-        if (maintenance) {
-          lastMaintenance = millis();
-          result = available ? reconcile(current, today) : Unverified;
-          available = available && result != Unverified;
-        }
+      bool available = read(current);
+      if (maintenance) {
+        lastMaintenance = millis();
+        result = available ? reconcile(current, today) : Unverified;
+        available = available && result != Unverified;
       }
       xSemaphoreGive(BatteryMeter::dongleLock);
       available = available && decode(current, parsed);
       lastSchedule = millis();
       xSemaphoreTake(mutex, portMAX_DELAY);
       view.activeDay = saved.day;
-      if (requestedDay) view.requestedDay = 0;
       if (result != None) view.result = result;
       view.currentAt = millis();
       if (available) {
         view.current = parsed;
         view.scheduleAt = view.currentAt;
-      } else if (requestedDay || maintenance) {
+      } else if (maintenance) {
         view.scheduleAt = 0;
       }
       view.available = available;
-      if (requestedDay && available) {
-        view.tou = true;
-        lastModeSuccess = view.modeAt = millis();
-      }
       xSemaphoreGive(mutex);
     }
     // The dongle can fail a second connection made immediately after reading the schedule.
@@ -606,19 +635,21 @@ inline void task(void*) {
         xSemaphoreGive(mutex);
       }
     }
-    serviceAutomatic(today, day);
+    serviceAutomatic(day);
     if (optimize) {
       Plan plan;
       PlanSource source;
-      const bool ok = optimizeTomorrow(day, plan, source);
+      const char* error = optimizeTomorrow(day, plan, source);
       xSemaphoreTake(mutex, portMAX_DELAY);
-      if (ok) {
+      if (!error) {
         view.optimized = plan;
         view.optimizedDay = day;
         view.optimizedAt = source.receivedAt;
         view.optimizedStored = source.stored;
+      } else {
+        view.optimizedDay = 0;
       }
-      view.forecastFailed = !ok;
+      view.forecastError = error;
       view.calculating = false;
       xSemaphoreGive(mutex);
     }
@@ -662,26 +693,30 @@ inline void routes(WebServer& server, bool emulated) {
     const auto day = tomorrow();
     xSemaphoreTake(mutex, portMAX_DELAY);
     if (!simulated && (!view.currentAt || millis() - view.currentAt >= 30000)) view.refresh = true;
-    const bool stale = view.optimizedStored ||
-        !ForecastData::recent(view.optimizedAt, time(nullptr), ForecastData::FRESH_SECONDS);
-    if (!simulated && day && server.arg("optimize") == "1" &&
-        (view.optimizedDay != day || stale) && !view.calculating) {
+    if (!simulated && day && server.arg("optimize") == "1" && !view.calculating) {
       view.optimize = view.calculating = true;
-      view.forecastFailed = false;
+      view.forecastError = nullptr;
     }
     const View snapshot = view;
     const auto automaticEnabled = automatic.enabled;
     const auto automaticDay = automatic.day;
     const char* autoStatus = automaticMessage;
+    const bool manualSelected = day && manual.day == day;
+    const bool queued = manualSelected || (day && automatic.enabled && automatic.day == day &&
+        snapshot.activeDay != day);
+    const Plan queuedPlan = manualSelected ? manual.plan : automatic.plan;
     xSemaphoreGive(mutex);
     String json = "{\"day\":\"" + dateLabel(day) + "\",\"active\":\"" + dateLabel(snapshot.activeDay) + "\"";
     json += ",\"live\":"; json += simulated ? "false" : "true";
     json += ",\"automatic\":"; json += automaticEnabled ? "true" : "false";
     json += ",\"automaticDay\":\"" + dateLabel(automaticDay) + "\"";
     json += ",\"automaticMessage\":\""; json += autoStatus; json += "\"";
-    json += ",\"busy\":"; json += snapshot.requestedDay ? "true" : "false";
+    json += ",\"busy\":"; json += snapshot.applying ? "true" : "false";
+    json += ",\"queued\":"; if (queued) append(json, queuedPlan); else json += "null";
+    json += ",\"queuedManual\":"; json += manualSelected ? "true" : "false";
     json += ",\"calculating\":"; json += snapshot.calculating ? "true" : "false";
-    json += ",\"forecastFailed\":"; json += snapshot.forecastFailed ? "true" : "false";
+    json += ",\"forecastFailed\":"; json += snapshot.forecastError ? "true" : "false";
+    json += ",\"forecastError\":\""; if (snapshot.forecastError) json += snapshot.forecastError; json += '"';
     json += ",\"optimizedStored\":";
     json += snapshot.optimizedDay == day && (snapshot.optimizedStored ||
         !ForecastData::recent(snapshot.optimizedAt, time(nullptr), ForecastData::FRESH_SECONDS)) ? "true" : "false";
@@ -712,10 +747,12 @@ inline void routes(WebServer& server, bool emulated) {
     xSemaphoreTake(mutex, portMAX_DELAY);
     Automatic update;
     update.enabled = enabled == "1";
-    const bool ok = update.enabled == automatic.enabled || storeAutomatic(update);
+    const bool applying = view.applying;
+    const bool ok = !applying && (update.enabled == automatic.enabled || storeAutomatic(update));
     if (ok) automaticMessage = "";
     xSemaphoreGive(mutex);
     if (ok) server.send(200, "text/plain", "");
+    else if (applying) server.send(409, "text/plain", "Ett schema håller på att skrivas.");
     else server.send(503, "text/plain", "Kunde inte spara inställningen för automatiken.");
   });
   server.on("/api/battery-schedule", HTTP_POST, [&server] {
@@ -731,15 +768,19 @@ inline void routes(WebServer& server, bool emulated) {
     }
     const auto selected = Choice(choice[0] - '0');
     xSemaphoreTake(mutex, portMAX_DELAY);
-    const bool allowed = !view.requestedDay && view.result != Unverified &&
-        (selected != Optimized || view.optimizedDay == day);
+    const bool allowed = !view.applying && view.result != Unverified &&
+        (selected != Optimized || (!view.calculating && view.optimizedDay == day));
+    bool stored = false;
     if (allowed) {
-      view.requested = selected == Optimized ? view.optimized : preset(selected);
-      view.requestedDay = day;
-      view.result = Queued;
+      Pending update;
+      update.day = day;
+      update.plan = selected == Optimized ? view.optimized : preset(selected);
+      stored = storeManual(update);
+      if (stored) view.result = Queued;
     }
     xSemaphoreGive(mutex);
-    if (allowed) server.send(202, "text/plain", "Förslaget är köat.");
+    if (stored) server.send(202, "text/plain", "Förslaget är sparat till schemabytet.");
+    else if (allowed) server.send(503, "text/plain", "Kortet kunde inte spara det valda schemat.");
     else server.send(409, "text/plain", "En ändring pågår eller förslaget är inaktuellt.");
   });
 }

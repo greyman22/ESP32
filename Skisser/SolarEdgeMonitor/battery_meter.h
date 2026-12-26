@@ -1,7 +1,9 @@
 #pragma once
 
+#include <algorithm>
 #include "p1_meter.h"
 #include "modbus_tcp.h"
+#include "battery_quarter_counters.h"
 
 namespace BatteryMeter {
 
@@ -13,8 +15,11 @@ constexpr uint16_t RATED_CAPACITY_REGISTER = 37758;  // Wh, two words
 constexpr uint16_t SOC_REGISTER = 37760;              // Tenths of a percent
 constexpr uint16_t FIRST_BATTERY_SOC_REGISTER = 37004; // Tenths of a percent
 // Try the inverter addresses previously checked on this installation, then the dongle.
-constexpr uint8_t STATUS_UNITS[] = {16, 1, DONGLE_UNIT};
+constexpr uint8_t INVERTER_UNIT = 1;
+constexpr uint8_t STATUS_UNITS[] = {INVERTER_UNIT, 16, DONGLE_UNIT};
 constexpr uint32_t STATUS_POLL_MS = 60000;
+constexpr uint16_t DAILY_ENERGY_REGISTER = 37784, RESERVE_REGISTER = 47082;
+struct DailyCounter { uint32_t start, stamp, inWh, outWh; };
 
 static EnergyHistory::Recorder history;
 static SemaphoreHandle_t lock = nullptr;
@@ -25,6 +30,125 @@ static double batterySoc = NAN, batteryStoredKwh = NAN;
 static uint32_t batteryStatusAt = 0;
 static time_t batteryStatusTime = 0;
 static SemaphoreHandle_t dongleLock = nullptr;
+static DailyCounter daily[EnergyHistory::DAYS] = {};
+static BatteryQuarterCounters::State quarterCounters;
+static_assert(BatteryQuarterCounters::QUARTERS == EnergyHistory::QUARTERS, "Battery quarter capacity");
+static double reserveSoc = NAN;
+static uint32_t reserveAt = 0;
+
+inline void loadDailyCounters() {
+  Preferences settings;
+  if (!settings.begin("bat-counter", true)) return;
+  DailyCounter saved[EnergyHistory::DAYS];
+  if (settings.getBytesLength("days") == sizeof(saved) && settings.getBytes("days", saved, sizeof(saved)) == sizeof(saved)) {
+    xSemaphoreTake(lock, portMAX_DELAY);
+    memcpy(daily, saved, sizeof(daily));
+    xSemaphoreGive(lock);
+  }
+  xSemaphoreTake(lock, portMAX_DELAY);
+  if (settings.getBytesLength("quarters-v1") == sizeof(quarterCounters))
+    settings.getBytes("quarters-v1", &quarterCounters, sizeof(quarterCounters));
+  xSemaphoreGive(lock);
+  settings.end();
+}
+
+inline bool pollDailyCounters() {
+  static uint32_t attemptedAt = 0, savedAt = 0;
+  static uint32_t savedDay = 0;
+  static bool dirty = false;
+  static bool quarterDirty = false;
+  if (!lock || DONGLE == WiFi.localIP()) return false;
+  const auto now = time(nullptr);
+  const auto day = EnergyHistory::midnight(now);
+  if (!day) return false;
+  const auto nextDay = EnergyHistory::nextMidnight(day);
+  const auto target = BatteryQuarterCounters::scheduledBoundary(now, nextDay);
+  const bool urgent = target && (quarterCounters.today.start != day || quarterCounters.last.boundary < target);
+  if (attemptedAt && millis() - attemptedAt < (urgent ? 12000u : STATUS_POLL_MS)) return false;
+  attemptedAt = millis();
+  WiFiClient client;
+  if (!client.connect(DONGLE, MODBUS_PORT, 1500)) return true;
+  vTaskDelay(pdMS_TO_TICKS(1500));
+  uint8_t bytes[8];
+  if (!ModbusTcp::readHolding(client, 1, INVERTER_UNIT, DAILY_ENERGY_REGISTER, 4, bytes)) return true;
+  const auto stamp = time(nullptr);
+  const auto charge = ModbusTcp::doubleWordAt(bytes), discharge = ModbusTcp::doubleWordAt(bytes + 4);
+  if (EnergyHistory::midnight(stamp) != day || charge > 100000 || discharge > 100000) return true;
+  auto& slot = daily[EnergyHistory::dayNumber(day) % EnergyHistory::DAYS];
+  xSemaphoreTake(lock, portMAX_DELAY);
+  const bool changed = slot.start != day || slot.inWh != charge * 10 || slot.outWh != discharge * 10;
+  slot = {day, uint32_t(stamp), charge * 10, discharge * 10};
+  const auto boundary = BatteryQuarterCounters::scheduledBoundary(stamp, nextDay);
+  if (boundary) {
+    const BatteryQuarterCounters::Reading reading = {uint32_t(stamp), boundary, slot.inWh, slot.outWh};
+    quarterDirty |= BatteryQuarterCounters::observe(quarterCounters, day, nextDay, reading);
+  }
+  xSemaphoreGive(lock);
+  dirty |= changed;
+  const auto toMidnight = nextDay - stamp;
+  const bool closing = toMidnight <= 120;
+  const bool saveDaily = closing || (dirty && (savedDay != day || millis() - savedAt >= 900000));
+  if (saveDaily || quarterDirty) {
+    Preferences settings;
+    if (settings.begin("bat-counter")) {
+      if (saveDaily && settings.putBytes("days", daily, sizeof(daily)) == sizeof(daily)) {
+        savedAt = millis();
+        savedDay = day;
+        dirty = false;
+      }
+      if (quarterDirty && settings.putBytes("quarters-v1", &quarterCounters, sizeof(quarterCounters)) == sizeof(quarterCounters))
+        quarterDirty = false;
+    }
+    settings.end();
+  }
+  return true;
+}
+
+// Call while holding the battery lock.
+inline void overlayCounters(EnergyHistory::Day& day, uint8_t* sources) {
+  if (!day.start) return;
+  const auto* counters = quarterCounters.today.start == day.start ? &quarterCounters.today :
+      quarterCounters.yesterday.start == day.start ? &quarterCounters.yesterday : nullptr;
+  if (!counters) return;
+  for (unsigned i = 0; i < day.count; ++i) {
+    const auto& quarter = counters->bins[i];
+    if (quarter.source != BatteryQuarterCounters::Counter && quarter.source != BatteryQuarterCounters::Estimated) continue;
+    day.bins[i] = {float(quarter.inWh), float(quarter.outWh), EnergyHistory::QUARTER_SECONDS, EnergyHistory::QUARTER_SECONDS};
+    sources[i] = quarter.source;
+  }
+}
+
+inline bool copyQuarterDay(uint32_t start, EnergyHistory::Day& day, uint8_t* sources) {
+  if (!lock || !start) return false;
+  if (!history.copyDay(start, day)) {
+    day = {};
+    day.start = start;
+    day.count = (EnergyHistory::nextMidnight(start) - start) / EnergyHistory::QUARTER_SECONDS;
+    if (day.count > EnergyHistory::QUARTERS) return false;
+  }
+  std::fill_n(sources, EnergyHistory::QUARTERS, 0);
+  xSemaphoreTake(lock, portMAX_DELAY);
+  overlayCounters(day, sources);
+  xSemaphoreGive(lock);
+  return true;
+}
+
+inline bool pollReserve() {
+  static uint32_t attemptedAt = 0;
+  if (!lock || DONGLE == WiFi.localIP() || (attemptedAt && millis() - attemptedAt < (reserveAt ? 900000 : 60000))) return false;
+  attemptedAt = millis();
+  WiFiClient client;
+  if (!client.connect(DONGLE, MODBUS_PORT, 1500)) return true;
+  vTaskDelay(pdMS_TO_TICKS(1500));
+  uint8_t bytes[2];
+  if (ModbusTcp::readHolding(client, 1, INVERTER_UNIT, RESERVE_REGISTER, 1, bytes) && ModbusTcp::wordAt(bytes) <= 1000) {
+    xSemaphoreTake(lock, portMAX_DELAY);
+    reserveSoc = ModbusTcp::wordAt(bytes) / 10.0;
+    reserveAt = millis();
+    xSemaphoreGive(lock);
+  }
+  return true;
+}
 
 inline bool storedEnergySample(uint32_t& stamp, uint32_t& wh) {
   if (!lock) return false;
@@ -126,9 +250,26 @@ inline void snapshot(bool emulated, bool battery, EnergyHistory::View& view) {
     view.estimated = battery;
     if (battery && lock) {
       xSemaphoreTake(lock, portMAX_DELAY);
+      overlayCounters(view.today, view.batteryQuarterSource);
+      view.days[EnergyHistory::DAYS - 1] = EnergyHistory::total(view.today);
       if (millis() - batteryStatusAt < 2 * STATUS_POLL_MS) {
         view.batterySoc = batterySoc;
         view.batteryStoredKwh = batteryStoredKwh;
+      }
+      if (reserveAt && millis() - reserveAt < 1800000) view.batteryReserveSoc = reserveSoc;
+      for (int i = EnergyHistory::DAYS - 1; i >= 0 && view.today.start; --i) {
+        const auto day = EnergyHistory::midnight(time_t(view.today.start) + 43200 -
+                                                (EnergyHistory::DAYS - 1 - i) * 86400);
+        const auto& counter = daily[EnergyHistory::dayNumber(day) % EnergyHistory::DAYS];
+        if (counter.start != day || counter.stamp < day || counter.stamp >= EnergyHistory::nextMidnight(day)) continue;
+        const auto seconds = uint32_t(counter.stamp - day);
+        // A saved older sample must not replace a more complete day after a reboot.
+        if (i == EnergyHistory::DAYS - 1 && time(nullptr) - counter.stamp >= 5 * STATUS_POLL_MS / 1000) continue;
+        if (i != EnergyHistory::DAYS - 1 && seconds + 120 < EnergyHistory::nextMidnight(day) - day &&
+            seconds < view.days[i].seconds) continue;
+        const auto coverage = max(uint32_t(1), seconds);
+        view.batteryCounters[i] = {float(counter.inWh), float(counter.outWh), coverage, coverage};
+        view.batteryCounterDays |= 1u << i;
       }
       xSemaphoreGive(lock);
     }
@@ -166,6 +307,7 @@ inline void snapshot(bool emulated, bool battery, EnergyHistory::View& view) {
 
 inline void task(void* profile) {
   const bool emulated = *static_cast<const bool*>(profile);
+  if (!emulated) loadDailyCounters();
   for (;;) {
     if (WiFi.status() != WL_CONNECTED) {
       vTaskDelay(pdMS_TO_TICKS(250));
@@ -176,8 +318,9 @@ inline void task(void* profile) {
       pollEmulator("http://192.0.2.10:8080/battery", emulatedBattery, true);
     } else {
       if (dongleLock) xSemaphoreTake(dongleLock, portMAX_DELAY);
+      const bool counted = pollDailyCounters();
       pollBattery();
-      pollChargeStatus();
+      if (!counted && !pollReserve()) pollChargeStatus();
       if (dongleLock) xSemaphoreGive(dongleLock);
     }
     vTaskDelay(pdMS_TO_TICKS(15000));

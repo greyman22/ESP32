@@ -3,6 +3,7 @@
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
 #include "energy_history.h"
+#include "battery_quarter_counters.h"
 
 namespace ForecastData {
 
@@ -93,6 +94,12 @@ inline ForecastData::State state(const Snapshot& prices, time_t now) {
       ? ForecastData::Stored : ForecastData::Fresh;
 }
 
+inline float priceAt(const Snapshot& prices, time_t stamp) {
+  if (!prices.start || !prices.count || stamp < prices.start) return NAN;
+  const auto index = (stamp - prices.start) / EnergyHistory::QUARTER_SECONDS;
+  return index < EnergyHistory::QUARTERS ? prices.prices[index] : NAN;
+}
+
 inline void addValue(Value& result, const EnergyHistory::Bin& bin, double price) {
   if (!isfinite(price)) {
     result.partial |= (bin.seconds && bin.first > 0) || (bin.secondSeconds && bin.second > 0);
@@ -111,8 +118,33 @@ inline void addValue(Value& result, const EnergyHistory::Bin& bin, double price)
 inline Value value(const EnergyHistory::View& energy, const Snapshot& prices) {
   Value result;
   if (energy.simulated || !prices.count || energy.today.start != prices.start) return result;
-  for (int i = 0; i < energy.today.count; ++i) addValue(result, energy.today.bins[i], prices.prices[i]);
+  for (int i = 0; i < energy.today.count; ++i) {
+    const auto& bin = energy.today.bins[i];
+    addValue(result, bin, prices.prices[i]);
+    result.estimated |= BatteryQuarterCounters::isEstimated(energy.batteryQuarterSource[i]) &&
+        isfinite(prices.prices[i]) && (bin.first > 0 || bin.second > 0);
+  }
   return result;
+}
+
+inline Value batteryValue(const EnergyHistory::View& energy, const Snapshot& prices, time_t now) {
+  auto amount = value(energy, prices);
+  if (!energy.today.start || now < energy.today.start || (!amount.hasCost && !amount.hasIncome)) return amount;
+  const auto elapsed = min(uint32_t(now - energy.today.start),
+                           uint32_t(EnergyHistory::nextMidnight(energy.today.start) - energy.today.start));
+  const auto sampled = EnergyHistory::total(energy.today);
+  amount.partial |= sampled.seconds + 60 < elapsed || sampled.secondSeconds + 60 < elapsed;
+  return amount;
+}
+
+inline double averageChargePrice(const EnergyHistory::View& energy, const Snapshot& prices, const Value& amount) {
+  if (!amount.hasCost || energy.simulated || energy.today.start != prices.start) return NAN;
+  double wh = 0;
+  for (int i = 0; i < energy.today.count; ++i) {
+    const auto& bin = energy.today.bins[i];
+    if (bin.seconds && isfinite(prices.prices[i])) wh += bin.first;
+  }
+  return wh > 0 ? amount.cost * 1000 / wh : NAN;
 }
 
 class PriceBody : public Stream {

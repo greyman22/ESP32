@@ -7,6 +7,7 @@
 #include "solar_history.h"
 #include "energy_charts.h"
 #include "price_charts.h"
+#include "quarter_archive.h"
 
 namespace Dashboard {
 
@@ -59,13 +60,14 @@ inline String carChargingIcon(const CarCharging::Indication& charging, bool fres
   return icon + label + "' aria-label='" + label + "'>&#9889;&#65038;</span>";
 }
 
-inline String dataIcon(const char* symbol, const char* name, ForecastData::State state) {
+inline String dataIcon(const char* symbol, const char* name, ForecastData::State state,
+                       const char* missing = " · saknas") {
   const String label = String(name) + (state == ForecastData::Stored ? " · sparade uppgifter" :
-      state == ForecastData::Fresh ? " · tillgängligt" : " · saknas");
+      state == ForecastData::Fresh ? " · tillgängligt" : missing);
   String html = "<span class='house-data-icon";
   if (state == ForecastData::Stored) html += " stored";
   else if (state == ForecastData::Fresh) html += " ready";
-  html += "' role='img' title='" + label + "' aria-label='" + label + "'>";
+  html += "' role='img' data-source='" + String(name) + "' title='" + label + "' aria-label='" + label + "'>";
   html += symbol;
   return html + "</span>";
 }
@@ -192,7 +194,7 @@ inline String solarPower(double watts) {
   return wholeNumber(watts) + "&nbsp;W";
 }
 
-enum OverviewMetric { SolarProduction, GridImport, GridExport, HouseDemand, GridCost, GridIncome, BatteryNet, MetricCount };
+enum OverviewMetric { SolarProduction, GridImport, GridExport, CarDemand, HouseDemand, MeanTemperature, GridCost, GridIncome, BatteryNet, MetricCount };
 
 struct OverviewCell {
   OverviewCell(double value = NAN, bool partial = false) : value(value), partial(partial) {}
@@ -207,9 +209,35 @@ struct OverviewDay {
 
 constexpr int OVERVIEW_DAYS = EnergyHistory::OVERVIEW_PAST_DAYS + 1;
 
+// Shared by the daily dashboard and the compact Badger projection.
+inline void overviewEnergy(OverviewCell (&cells)[MetricCount], bool hasSolar, bool hasGrid, bool hasBattery,
+                           const SolarHistory::Energy& solarDay, const EnergyHistory::Bin& gridDay,
+                           const EnergyHistory::Bin& batteryDay, const CarChargeHistory::Journal& car,
+                           uint32_t start, uint32_t end) {
+  const uint32_t elapsed = end - start;
+  if (hasSolar && isfinite(solarDay.kwh)) cells[SolarProduction] = {solarDay.kwh * 1000, solarDay.partial};
+  if (hasGrid && gridDay.seconds) cells[GridImport] = {gridDay.first, gridDay.seconds + 60 < elapsed};
+  if (hasGrid && gridDay.secondSeconds) cells[GridExport] = {gridDay.second, gridDay.secondSeconds + 60 < elapsed};
+  bool carPartial = false;
+  const double carWh = CarChargeHistory::dayWh(car, start, end, carPartial);
+  if (carWh > 0 || (car.since && car.since < end)) {
+    cells[CarDemand] = {carWh, carPartial};
+  }
+  if (hasBattery && batteryDay.seconds && batteryDay.secondSeconds) {
+    const auto demand = houseBalance(cells[SolarProduction].value, batteryDay.first - batteryDay.second,
+                                     cells[GridImport].value - cells[GridExport].value) - carWh;
+    if (isfinite(demand) && demand >= 0) {
+      cells[HouseDemand] = {demand, cells[SolarProduction].partial || cells[GridImport].partial ||
+          cells[GridExport].partial || (isfinite(cells[CarDemand].value) && carPartial) ||
+          min(batteryDay.seconds, batteryDay.secondSeconds) + 60 < elapsed};
+    }
+  }
+}
+
 inline void overviewDays(OverviewDay (&days)[OVERVIEW_DAYS], const SolarHistory::Snapshot& solar,
                          const EnergyHistory::View& grid, const EnergyHistory::View& battery,
-                         const SpotPrices::Value& gridToday, const SpotPrices::Value& batteryToday, time_t now) {
+                         const SpotPrices::Value& gridToday, const SpotPrices::Value& batteryToday,
+                         const CarChargeHistory::Journal& car, time_t now) {
   const auto today = EnergyHistory::midnight(now);
   if (!today) return;
   const bool hasSolar = solar.day == SolarHistory::calendarDay(today);
@@ -218,33 +246,26 @@ inline void overviewDays(OverviewDay (&days)[OVERVIEW_DAYS], const SolarHistory:
   uint32_t start = today;
   for (int i = OVERVIEW_DAYS - 1; i >= 0; --i) {
     const bool current = i == OVERVIEW_DAYS - 1;
-    const uint32_t elapsed = (current ? now : EnergyHistory::nextMidnight(start)) - start;
+    const uint32_t end = current ? now : EnergyHistory::nextMidnight(start);
+    const uint32_t elapsed = end - start;
     const int index = EnergyHistory::DAYS - OVERVIEW_DAYS + i;
     const auto& solarDay = solar.days[SolarHistory::DAYS - OVERVIEW_DAYS + i];
     const auto& gridDay = grid.days[index];
     const auto& batteryDay = battery.days[index];
     auto& cells = days[i].cells;
     days[i].start = start;
-    if (hasSolar && isfinite(solarDay.kwh)) cells[SolarProduction] = {solarDay.kwh * 1000, solarDay.partial};
-    if (hasGrid && gridDay.seconds) cells[GridImport] = {gridDay.first, gridDay.seconds + 60 < elapsed};
-    if (hasGrid && gridDay.secondSeconds) cells[GridExport] = {gridDay.second, gridDay.secondSeconds + 60 < elapsed};
-    if (hasBattery && batteryDay.seconds && batteryDay.secondSeconds) {
-      const auto demand = houseBalance(cells[SolarProduction].value, batteryDay.first - batteryDay.second,
-                                       cells[GridImport].value - cells[GridExport].value);
-      if (isfinite(demand) && demand >= 0) {
-        cells[HouseDemand] = {demand, cells[SolarProduction].partial || cells[GridImport].partial ||
-            cells[GridExport].partial || min(batteryDay.seconds, batteryDay.secondSeconds) + 60 < elapsed};
-      }
-    }
+    overviewEnergy(cells, hasSolar, hasGrid, hasBattery, solarDay, gridDay, batteryDay, car, start, end);
+    const auto temp = QuarterArchive::temperatureAverage(start, now);
+    if (temp.hours) cells[MeanTemperature] = {temp.degrees, temp.hours < temp.expected};
     if (hasGrid) {
-      const auto& money = current ? gridToday : grid.pastMoney[i];
+      const auto& money = current ? gridToday : grid.pastMoney[index];
       if (money.hasCost) cells[GridCost] = {money.cost, money.partial || cells[GridImport].partial};
       if (money.hasIncome) cells[GridIncome] = {money.income, money.partial || cells[GridExport].partial};
     }
     if (hasBattery) {
-      const auto& money = current ? batteryToday : battery.pastMoney[i];
+      const auto& money = current ? batteryToday : battery.pastMoney[index];
       if (money.hasCost && money.hasIncome) cells[BatteryNet] = {money.income - money.cost,
-          money.partial || min(batteryDay.seconds, batteryDay.secondSeconds) + 60 < elapsed};
+          money.partial || money.estimated || min(batteryDay.seconds, batteryDay.secondSeconds) + 60 < elapsed};
     }
     if (i) start = EnergyHistory::midnight(start - 1);
   }
@@ -254,11 +275,14 @@ inline String dailyOverview(const SolarHistory::Snapshot& solar, const EnergyHis
                             const EnergyHistory::View& battery, const SpotPrices::Value& gridToday,
                             const SpotPrices::Value& batteryToday, time_t now) {
   OverviewDay days[OVERVIEW_DAYS];
-  overviewDays(days, solar, grid, battery, gridToday, batteryToday, now);
-  constexpr const char* labels[MetricCount] = {"Solproduktion", "Från elnätet", "Till elnätet", "Husets behov",
-      "Kostnad elnät", "Intäkt elnät", "Batteri netto"};
+  static CarChargeHistory::Journal car;
+  bool storageError;
+  CarChargeHistory::snapshot(car, storageError);
+  overviewDays(days, solar, grid, battery, gridToday, batteryToday, car, now);
+  constexpr const char* labels[MetricCount] = {"Solproduktion", "Från elnätet", "Till elnätet", "Billaddning", "Husets behov",
+      "Medeltemp", "Kostnad elnät", "Intäkt elnät", "Batteri netto"};
   constexpr const char* headings[OVERVIEW_DAYS] = {"−3", "−2", "−1", "Idag"};
-  String html = "<table class='overview-table' aria-label='Energi och ekonomi per dag'><thead><tr><th scope='col'>Namn</th>";
+  String html = "<table class='overview-table' aria-label='Energi, temperatur och ekonomi per dag'><thead><tr><th scope='col'>Namn</th>";
   for (int i = 0; i < OVERVIEW_DAYS; ++i) {
     html += "<th scope='col' title='" + (days[i].start ? periodLabel(days[i].start, "%Y-%m-%d") : String()) +
         "'>" + headings[i] + "</th>";
@@ -267,13 +291,16 @@ inline String dailyOverview(const SolarHistory::Snapshot& solar, const EnergyHis
   bool partial = false;
   for (int metric = 0; metric < MetricCount; ++metric) {
     const bool money = metric >= GridCost;
-    html += "<tr class='" + String(money ? "overview-money" : "overview-energy") + "'><th scope='row'>" + labels[metric] + "</th>";
+    const bool temperature = metric == MeanTemperature;
+    html += "<tr class='" + String(money ? "overview-money" : temperature ? "overview-temperature" : "overview-energy") +
+        "'><th scope='row'>" + labels[metric] + "</th>";
     for (const auto& day : days) {
       const auto& cell = day.cells[metric];
       html += "<td>";
       if (!isfinite(cell.value)) html += "—";
       else {
         if (money) html += kronor(cell.value);
+        else if (temperature) html += QuarterArchive::temperatureText(cell.value) + "&nbsp;°C";
         else if (metric == SolarProduction) html += energyLabel(cell.value) + "&nbsp;kWh";
         else html += kwh(cell.value / 1000) + "&nbsp;kWh";
         if (cell.partial) {
@@ -285,10 +312,68 @@ inline String dailyOverview(const SolarHistory::Snapshot& solar, const EnergyHis
     }
     html += "</tr>";
   }
-  html += "</tbody></table><small>Spotpris SE3, exkl. moms och avgifter. — saknas.";
-  if (partial) html += " * Delvärde.";
+  html += "</tbody></table><small>Billaddningen uppskattas och dras av från huset när den har registrerats. "
+          "För äldre dagar kan billaddning ingå i husets behov. Spotpris SE3, exkl. moms och avgifter. - saknas.";
+  if (car.since && storageError) html += " Billaddningsloggen kunde inte sparas.";
+  if (partial) html += " * Delvärde eller uppskattning.";
   html += "</small>";
   return html;
+}
+
+inline String carChargeTable() {
+  static CarChargeHistory::Journal car;
+  bool storageError;
+  CarChargeHistory::snapshot(car, storageError);
+  String html;
+  if (storageError) html += "<p>Billaddningsloggen kunde inte sparas.</p>";
+  if (!car.count && !car.active.start) return html + "<p>Inga laddtillfällen registrerade.</p>";
+  html += "<table class='car-sessions'><thead><tr><th>Start</th><th>Tid</th><th>kWh</th><th>Kostnad</th></tr></thead><tbody>";
+  SpotPrices::Snapshot prices = {};
+  const auto append = [&](const CarChargeHistory::Session& session, bool active) {
+    const auto seconds = session.end - session.start;
+    uint32_t coverage = session.pricedSeconds;
+    double cost = session.cost;
+    if (coverage < seconds) {
+      uint32_t archivedCoverage;
+      double archivedCost;
+      CarChargeHistory::spotCost(session, prices, QuarterArchive::fillSpotPrices, archivedCost, archivedCoverage);
+      if (archivedCoverage > coverage) {
+        cost = archivedCost;
+        coverage = archivedCoverage;
+      }
+    }
+    const unsigned minutes = seconds / 60;
+    html += "<tr><th scope='row'>" + periodLabel(session.start, "%d/%m/%Y %H:%M") + "<small>";
+    html += active ? (time(nullptr) - session.end >= CarChargeHistory::MAX_GAP
+        ? "Väntar på mätdata · " : "Pågående · ") : "";
+    html += session.test ? "Kia-test" : session.manual ? "Manuell" : "Automatisk";
+    if (session.recovery == CarChargeHistory::Recovered) html += " · återställd";
+    if (session.recovery == CarChargeHistory::Reconstructed) html += " · uppskattad fortsättning";
+    if (session.partial) html += " · avbruten mätning";
+    if (!active && seconds == CarCharging::MAX_SESSION_SECONDS) html += " · 6-timmarsgräns";
+    html += "</small>";
+    if (!active) {
+      html += session.partial ? "<small>Senast loggat " : "<small>Slut cirka ";
+      html += periodLabel(session.end, EnergyHistory::midnight(session.start) == EnergyHistory::midnight(session.end)
+          ? "%H:%M" : "%d/%m %H:%M");
+      html += "</small>";
+    }
+    html += "</th><td>";
+    if (minutes >= 60) html += String(minutes / 60) + " t ";
+    html += minutes ? String(minutes % 60) + " min" : String("&lt;1 min");
+    html += "</td><td>" + energyLabel(CarChargeHistory::energyWh(session, session.start, session.end)) +
+        "</td><td>";
+    html += coverage ? kronor(cost) : String("–");
+    if (coverage && (coverage < seconds || session.partial ||
+        session.recovery == CarChargeHistory::Reconstructed)) html += '*';
+    html += "</td></tr>";
+  };
+  if (car.active.start) append(car.active, true);
+  for (unsigned i = 0; i < car.count; ++i)
+    append(car.sessions[(car.next + CarChargeHistory::LIMIT - 1 - i) % CarChargeHistory::LIMIT], false);
+  return html + "</tbody></table><small>Uppskattad energi × kvartens spotpris, exkl. moms och avgifter. "
+      "* Delbelopp eller uppskattning. Vid avbruten mätning är sluttiden okänd. Korta avbrott kan räknas in "
+      "när mätningen på samma fas tyder på fortsatt laddning.</small>";
 }
 
 inline String solarChart(const SolarHistory::Snapshot& energy) {
@@ -398,17 +483,19 @@ inline String newsList(const News::Headlines& news) {
 inline String page(const String& release, const String& history, double watts,
                    const String& solar, const String& bitcoin, const String& source,
                    const String& bitcoinStatus, const String& change, const String& charts,
-                   const SolarHistory::Snapshot& solarEnergy,
+                   const SolarHistory::Snapshot& solarEnergy, const EnergyHistory::Day& solarDay,
                    const P1Meter::Reading& grid, const News::Headlines& news,
                    const EnergyHistory::View& gridEnergy, const EnergyHistory::View& battery,
-                   const SpotPrices::Snapshot& spotPrices, bool manualControl, double forecast,
-                   bool forecastPartial, const char* forecastMissing, bool solarConnected,
+                   const SpotPrices::Snapshot& spotPrices, bool physical, double forecast,
+                   bool forecastPartial, const char* forecastMissing,
                    ForecastData::State weatherState) {
   const auto gridMoney = SpotPrices::value(gridEnergy, spotPrices);
-  const auto batteryMoney = SpotPrices::value(battery, spotPrices);
+  const auto batteryMoney = SpotPrices::batteryValue(battery, spotPrices, time(nullptr));
   const auto priceTime = SpotPrices::displayTime();
   const auto priceDay = EnergyHistory::midnight(priceTime);
-  const bool gridFresh = grid.available && !grid.stale;
+  const bool gridFresh = grid.available && !grid.stale && isfinite(grid.watts);
+  const bool batteryPowerAvailable = !battery.simulated && isfinite(battery.watts);
+  const bool batteryReady = batteryPowerAvailable && isfinite(battery.batterySoc);
   const auto charging = gridFresh || grid.carCharging.manual ? grid.carCharging : CarCharging::Indication{};
   String html;
   html.reserve(12600);
@@ -463,7 +550,7 @@ background:#f4cd75;color:#523300;width:11px;height:11px;line-height:13px;font-si
 .house-glyph.sun::before{width:2px;height:2px;top:3px;left:3px;border-radius:50%;
 box-shadow:0 -8px,0 8px,-8px 0,8px 0,-6px -6px,6px -6px,-6px 6px,6px 6px}
 .house-glyph.battery{box-sizing:border-box;width:15px;height:10px;margin-right:2px;border:1.5px solid currentColor;border-radius:2px}
-.house-glyph.battery::before{inset:1px 3px 1px 1px;border-radius:1px}
+.house-data-icon.ready .house-glyph.battery::before{inset:1px 3px 1px 1px;border-radius:1px}
 .house-glyph.battery::after{width:2px;height:4px;top:2px;right:-4px;border-radius:0 1px 1px 0}
 .flow-diagram{display:block;width:100%;height:auto;overflow:visible}
 .flow-diagram text{text-anchor:middle;fill:#edf8ef;font:11px system-ui,sans-serif}
@@ -486,6 +573,9 @@ box-shadow:0 -8px,0 8px,-8px 0,8px 0,-6px -6px,6px -6px,-6px 6px,6px 6px}
 .charging-controls button{font:inherit;font-size:.78rem;color:#f1fff5;background:#285346;border:1px solid #759a87;border-radius:6px;padding:5px 12px}
 .charging-controls button[aria-pressed=true]{background:#e2f5e8;color:#153e32;font-weight:650}
 .charging-settings [role=status]:empty{display:none}
+.car-sessions th,.car-sessions td{font-size:.72rem;padding:4px 2px}
+.car-sessions small{margin:0;font-size:.66rem}
+.car-sessions td{white-space:nowrap}
 @keyframes power-motion{to{stroke-dashoffset:-16}}
 @media(prefers-reduced-motion:reduce){.flow-route.inward .flow-motion,.flow-route.outward .flow-motion{animation:none}}
 .solar,.solar>summary{background:#fff3cb;color:#493b14}
@@ -502,6 +592,10 @@ box-shadow:0 -8px,0 8px,-8px 0,8px 0,-6px -6px,6px -6px,-6px 6px,6px 6px}
 .price-tray{fill:#fff;stroke:#82a794}
 .price-zero{stroke:#668478;stroke-width:.7}.price-bar{fill:#54816e}.price-now{fill:#a65a12}.price-gap{fill:#b7c8c0}
 .price-bars,.price-current{fill:none}.price-bars{stroke:#54816e}.price-current{stroke:#a65a12}
+.price-values{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:2px 6px;margin:6px 0;font-size:.68rem;font-variant-numeric:tabular-nums}
+.price-values div{display:flex;justify-content:space-between;align-items:center;gap:2px;padding:2px 3px;border-bottom:1px solid #e1e9e3}
+.price-values dd{margin:0;white-space:nowrap}.price-values .current{background:#f9efda;color:#634817;font-weight:650}
+@media(max-width:345px){.price-values{grid-template-columns:repeat(2,minmax(0,1fr))}}
 .price-meter small{color:#234c3a;font-size:.7rem;font-weight:650}
 .metrics{background:#fff;border-radius:14px;padding:10px 14px;margin-top:8px}.metrics p{margin:0 0 5px;font-size:.8rem}
 .grid{background:#e2eee8}
@@ -518,6 +612,8 @@ box-shadow:0 -8px,0 8px,-8px 0,8px 0,-6px -6px,6px -6px,-6px 6px,6px 6px}
 .grid.battery{background:#e8eaf4}.energy-periods{font-size:.8rem}
 .energy-periods label{margin-right:8px}.energy-chart{background:#fff;margin:6px 0 0;padding:8px;border-radius:10px}
 .energy-chart svg{display:block;width:100%;margin-top:5px}.energy-chart text{font:8px system-ui;fill:#3e554c}
+.solar-day-line{fill:none;stroke:#98711a;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}
+.energy-spot{white-space:nowrap;color:#52685f}
 .energy-axis{stroke:#dbe5de}.energy-charge{fill:#287552}.energy-discharge{fill:#3c5a9c;color:#334d8a}
 .energy-chart figcaption span:before{content:'';display:inline-block;width:.65em;height:.65em;margin:0 .25em 0 .4em;border-radius:2px;background:#287552}
 .energy-chart figcaption .energy-discharge:before{background:#3c5a9c}
@@ -546,8 +642,11 @@ table{width:100%;border-collapse:collapse;font-size:.82rem}th,td{padding:5px 0;b
 .overview-table td{white-space:nowrap;letter-spacing:-.02em}
 .overview-energy td{background:#e8f3eb;color:#254938}
 .overview-money td{background:#f9efda;color:#634817}
+.overview-temperature td{background:#e8eefb;color:#304876}
 .overview-table sup{font-size:.65em}
 .overview small{display:block;color:#43594e;margin:6px 2px 0;font-size:.66rem}
+.overview-export{display:flex;align-items:center;flex-wrap:wrap;gap:4px 8px;margin:6px 2px 0;font-size:.7rem}
+.overview-export input,.overview-export button{font:inherit}
 .flow-card>summary{position:relative}
 .flow-card>summary::after{content:'+';position:absolute;right:4px;top:0}
 .flow-card[open]>summary::after{content:'−'}
@@ -566,6 +665,7 @@ table{width:100%;border-collapse:collapse;font-size:.82rem}th,td{padding:5px 0;b
 .energy-tabs>input:checked+label,.battery-proposals button[aria-pressed=true]{background:#fff;font-weight:650}
 .energy-tabs>input:focus-visible+label{outline:2px solid #465d9c}
 .energy-panel{display:none;grid-column:1/-1}
+.battery-value-note{grid-column:1/-1;color:#43594e}
 #battery-charts-tab:checked~.battery-charts-panel,#battery-schedule-tab:checked~.battery-schedule-panel,
 #grid-history-tab:checked~.grid-history-panel,#grid-prices-tab:checked~.grid-prices-panel{display:block}
 .battery-proposals{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px}
@@ -593,39 +693,50 @@ table{width:100%;border-collapse:collapse;font-size:.82rem}th,td{padding:5px 0;b
   html += R"HTML(</ol></details><details class="flow-card"><summary><h2>Husets förbrukning</h2><div id="power-flow" data-live>)HTML";
   html += powerFlow(watts, battery.watts, grid, charging);
   html += "</div><div id='house-data-status' class='house-data-status' data-live aria-label='Datakällor'>";
-  html += dataIcon("kr", "Elpriser", spotPrices.start == priceDay ? SpotPrices::state(spotPrices, priceTime) : ForecastData::Missing);
+  const auto priceState = spotPrices.start == priceDay && isfinite(SpotPrices::priceAt(spotPrices, priceTime))
+      ? SpotPrices::state(spotPrices, priceTime) : ForecastData::Missing;
+  html += dataIcon("kr", "Elpriser", priceState);
   html += dataIcon("<span class='house-glyph cloud' aria-hidden='true'></span>", "Väderprognos", weatherState);
   html += dataIcon("<span class='house-glyph sun' aria-hidden='true'></span>", "Solpaneler",
-                   solarConnected ? ForecastData::Fresh : ForecastData::Missing);
+                   physical && isfinite(watts) ? ForecastData::Fresh : ForecastData::Missing);
   html += dataIcon("<span class='house-glyph battery' aria-hidden='true'></span>", "Batteri",
-                   isfinite(battery.watts) && !battery.simulated ? ForecastData::Fresh : ForecastData::Missing);
-  html += dataIcon("&#9889;&#65038;", "Elnät", grid.available && !grid.stale && !grid.simulated ? ForecastData::Fresh : ForecastData::Missing);
-  html += "</div></summary><div class='house-tabs'>";
-  if (manualControl) {
-    html += R"HTML(<input id="house-charge-tab" type="radio" name="house-tab" checked><label for="house-charge-tab">Billaddning</label>
-<input id="house-day-tab" type="radio" name="house-tab"><label for="house-day-tab">Dagsöversikt</label>
-<input id="house-tax-tab" type="radio" name="house-tab"><label for="house-tax-tab">Skatteunderlag</label>
+                   batteryReady ? ForecastData::Fresh : ForecastData::Missing,
+                   batteryPowerAvailable ? " · väntar på laddningsnivå" : " · aktuell effekt saknas");
+  html += dataIcon("&#9889;&#65038;", "Elnät", gridFresh && !grid.simulated ? ForecastData::Fresh : ForecastData::Missing);
+  html += R"HTML(</div></summary><div class="house-tabs">
+<input id="house-day-tab" type="radio" name="house-tab" checked><label for="house-day-tab">Dagsöversikt</label>)HTML";
+  if (physical) {
+    html += R"HTML(<input id="house-tax-tab" type="radio" name="house-tab"><label for="house-tax-tab">Skatteunderlag</label>
+<input id="house-charge-tab" type="radio" name="house-tab"><label for="house-charge-tab">Billaddning</label>
 <div class="house-panel house-charge-panel"><div id="charging-controls" class="charging-controls" data-live role="group" aria-label="Billaddningsstatus">)HTML";
     html += chargingControls(charging.watts > 0);
-    html += R"HTML(</div><small>På uppskattar 2,7 kW. Nästa upptäckta start eller stopp uppdaterar statusen automatiskt.</small><small id="charging-notice" role="status"></small></div>
+    html += R"HTML(</div><small>På uppskattar 2,7 kW. Registreringen avslutas efter högst 6 timmar.</small><small id="charging-notice" role="status"></small>
+<h3>Laddtillfällen</h3><div id="charging-history">Hämtar laddtillfällen …</div></div>
 <div class="house-panel house-tax-panel"><p class="house-tax-total">I år <strong id="tax-this-year">—</strong><small>Förra året <span id="tax-last-year">—</span></small></p>
 <small>Beräknad återförd nätel för avslutade dygn. Uppskattade batterivärden ingår.</small>
 <small id="tax-status" role="status"></small>
 <details class="tax-days"><summary>Dagsrapport</summary>
 <label>År <input id="tax-year" type="number" min="2020" step="1"></label>
 <a id="tax-download" class="tax-download">Ladda ner CSV</a><div id="tax-days"></div></details></div>)HTML";
-  } else {
-    html += R"HTML(<input id="house-day-tab" type="radio" name="house-tab" checked><label for="house-day-tab">Dagsöversikt</label>)HTML";
   }
-  html += "<div id='daily-overview' class='house-panel house-day-panel overview' data-live>";
+  html += "<div class='house-panel house-day-panel overview'><div id='daily-overview' data-live>";
   html += dailyOverview(solarEnergy, gridEnergy, battery, gridMoney, batteryMoney, time(nullptr));
+  html += "</div>";
+  if (physical) {
+    const String month = periodLabel(time(nullptr), "%Y-%m");
+    html += "<form class='overview-export' action='/api/temperature-history.csv' method='get'>"
+        "<label>Temperatur och elkostnad <input type='month' name='month' value='" + month + "' max='" + month + "'></label>"
+        "<button type='submit'>Hämta CSV</button></form>";
+  }
   html += R"HTML(</div></div></details><details class="tile solar"><summary><span class="solar-heading">Solpaneler just nu</span><strong><span id="watts" data-live>)HTML";
   html += solarPower(watts);
   html += R"HTML(</span></strong><small id="solar-today" class="tile-meta solar-today" data-live>)HTML";
   html += solarToday(solarEnergy);
   html += R"HTML(</small><span id="solar-gauge" class="tile-meter" data-live>)HTML";
   html += solarGauge(watts);
-  html += R"HTML(</span></summary><div id="solar-energy-chart" data-live>)HTML";
+  html += R"HTML(</span></summary><div id="solar-day-chart" data-live>)HTML";
+  html += solarDayChart(solarDay);
+  html += R"HTML(</div><div id="solar-energy-chart" data-live>)HTML";
   html += solarChart(solarEnergy);
   html += R"HTML(</div><details class="solar-tech"><summary>Tekniska värden</summary><div id="metrics" class="metrics" data-live>)HTML";
   html += solar;
@@ -640,8 +751,8 @@ table{width:100%;border-collapse:collapse;font-size:.82rem}th,td{padding:5px 0;b
   html += R"HTML(</span></span><span id="price-gauge" class="tile-meter price-meter" data-live>)HTML";
   html += priceGauge(priceTime);
   html += R"HTML(</span></summary><div class="tile-detail energy-tabs" role="group" aria-label="Vy för elnätet">
-<input id="grid-history-tab" name="grid-view" type="radio" checked><label for="grid-history-tab">Historik</label>
-<input id="grid-prices-tab" name="grid-view" type="radio"><label for="grid-prices-tab">Elpriser</label>
+<input id="grid-prices-tab" name="grid-view" type="radio" checked><label for="grid-prices-tab">Elpriser</label>
+<input id="grid-history-tab" name="grid-view" type="radio"><label for="grid-history-tab">Historik</label>
 <div class="energy-panel grid-history-panel"><div class="energy-periods" role="group" aria-label="Period för utbyte med elnätet">
 <input id="grid-quarter" name="grid-period" type="radio" checked><label for="grid-quarter">Idag per kvart</label>
 <input id="grid-ten" name="grid-period" type="radio"><label for="grid-ten">10 dagar</label>
@@ -664,11 +775,15 @@ table{width:100%;border-collapse:collapse;font-size:.82rem}th,td{padding:5px 0;b
   html += batterySummary(battery);
   html += R"HTML(</span><small id="battery-today" class="tile-meta" data-live>)HTML";
   html += todayEnergy(battery, true);
-  html += R"HTML(</small><small id="battery-money" class="tile-meta" data-live>)HTML";
-  html += batteryNet(batteryMoney);
-  html += R"HTML(</small><small id="battery-forecast" class="tile-meta" data-live
-title="Prognos till midnatt. Mätt utfall och väntad laddning och urladdning värderas till spotpris. * Sparade underlag eller delvis saknade mätvärden.">)HTML";
-  html += batteryForecast(forecast, forecastPartial, forecastMissing);
+  html += R"HTML(</small><small id="battery-money" class="tile-meta" data-live
+title="Mätt utfall och prognos till midnatt, värderade till spotpris.">)HTML";
+  html += batteryOutcome(batteryMoney, forecast, forecastPartial, forecastMissing);
+  html += R"HTML(</small><small id="battery-average-charge-price" class="tile-meta" data-live
+title="Volymvägt spotpris för dagens batteriladdning, exklusive moms och avgifter.">Laddsnitt idag )HTML";
+  const auto chargePrice = SpotPrices::averageChargePrice(battery, spotPrices, batteryMoney);
+  if (isfinite(chargePrice)) html += priceLabel(chargePrice) + "&nbsp;kr/kWh" +
+      (batteryMoney.partial || batteryMoney.estimated ? "*" : "");
+  else html += "–";
   html += R"HTML(</small><span id="battery-gauge" class="tile-meter" data-live>)HTML";
   html += batteryGauge(battery);
   html += R"HTML(</span></summary><div class="tile-detail energy-tabs" role="group" aria-label="Batterivy">
@@ -678,13 +793,17 @@ title="Prognos till midnatt. Mätt utfall och väntad laddning och urladdning v�
 <input id="battery-quarter" name="battery-period" type="radio" checked><label for="battery-quarter">Idag per kvart</label>
 <input id="battery-ten" name="battery-period" type="radio"><label for="battery-ten">10 dagar</label>
 <div id="battery-quarter-chart" class="energy-quarter" data-live>)HTML";
-  html += energyChart(battery, false, true);
+  html += energyChart(battery, false, true, &spotPrices);
   html += R"HTML(</div><div id="battery-daily-chart" class="energy-daily" data-live>)HTML";
-  html += energyChart(battery, true, true);
+  html += energyChart(battery, true, true, &spotPrices);
   html += R"HTML(</div></div><div id="battery-energy-source" data-live>)HTML";
   const String batteryBreakdown = todayMoney(batteryMoney, true);
   if (!batteryBreakdown.isEmpty()) html += "<p>" + batteryBreakdown + "</p>";
-  if (battery.estimated) html += "<p>Energivärdena beräknas från uppmätt batterieffekt.</p>";
+  if (battery.estimated) {
+    if (battery.batteryCounterDays) html += "<p>Dygnssummorna hämtas från Huawei när räknarvärden finns.</p>";
+    html += "<p>Kvartsvärden hämtas från Huaweis energiräknare när mätningar finns. "
+        "Övriga kvartar använder uppmätt batterieffekt. ≈ markerar uppskattade kvartsvärden.</p>";
+  }
   html += spotNote(batteryMoney, true);
   html += R"HTML(</div></div><div class="energy-panel battery-schedule-panel">
 <h3>Schema i dongeln</h3>
@@ -700,11 +819,20 @@ title="Prognos till midnatt. Mätt utfall och väntad laddning och urladdning v�
 <button type="button" data-choice="2" aria-pressed="false">Kvällstopp</button>
 <button type="button" data-choice="3" aria-pressed="false">Optimerat</button>
 </div><div id="battery-proposed-schedule"></div>
-<button type="button" class="battery-apply" id="battery-apply" disabled>Aktivera för imorgon</button>
+<button type="button" class="battery-apply" id="battery-apply" disabled>Välj för imorgon</button>
+<div id="battery-queued" hidden><h3 id="battery-queued-title"></h3><div id="battery-queued-plan"></div></div>
 <button type="button" class="battery-automatic" id="battery-automatic" aria-pressed="false" disabled>
-Automatisk optimering kl. 21 <span id="battery-automatic-state" aria-hidden="true">Av</span></button>
+<span>Automatisk optimering kl. 21 <small>· schemabyte från 23:50</small></span><span id="battery-automatic-state" aria-hidden="true">Av</span></button>
 <small id="battery-automatic-notice" role="status"></small>
-<p id="battery-schedule-notice" role="status"></p></div>
+<p id="battery-schedule-notice" role="status"></p>
+<details class="solar-tech"><summary>Om optimeringsalgoritmen</summary>
+<p>Kortet jämför laddning, urladdning och vila för varje kvart. Det använder morgondagens spotpriser och solprognos. Husets behov uppskattas från tidigare uppmätta kvartar, med en temperaturmodell när historiken saknas.</p>
+<p>Modellen räknar med 20,7 kWh lagringskapacitet, 1 kWh reserv och högst 6 kW laddning. Den utgår från den nedre fjärdedelen av tidigare förbrukning vid samma klockslag och drar av registrerad billaddning. Planeringen räknar med högst 2,5 kW urladdning efter solel för att ge batteriet mer tid att bli tömt. I drift kan effekten nå 4 kW om huset behöver det.</p>
+<p>Optimerade scheman kan ladda fram till kl. 21:00. Modellen börjar och slutar vid reserven. Efter den sista optimerade perioden får batteriet extra tid att försörja huset om det finns energi kvar. Reservtiden använder kvartar med noll eller positivt spotpris och slutar senast 23:44 inför schemabytet.</p>
+<p>Förlusten är 2 % vid laddning och 2 % vid urladdning, vilket ger 96,04 % verkningsgrad för en hel cykel. Slitage dras av med 2 öre per kWh i vardera riktningen. Beräkningen använder också ett schablonpåslag på 60 öre per köpt kWh.</p>
+<p>Med upp till 14 perioder räknar kortet fram det högsta beräknade överskottet. Därefter väljer det högst 8 perioder om skillnaden är högst 10 öre för hela dygnet. Annars prövar det högst 10 perioder med samma gräns. Om även det ger mer än 10 öre lägre överskott används det bästa förslaget med upp till 14 perioder.</p>
+</details></div>
+<small class="battery-value-note">* Vissa kvartsvärden saknas eller är uppskattade. En stjärna vid dygnsprognosen kan också betyda att sparade underlag används.</small>
 </div></details><details class="tile btc" aria-labelledby="btc-label"><summary><h2 id="btc-label">Bitcoin (BTC)</h2><strong><span id="bitcoin" data-live>)HTML";
   html += bitcoin;
   html += R"HTML(</span> <small style="display:inline">USD</small></strong><small id="btc-trend" class="btc-trend" data-live>)HTML";
@@ -736,30 +864,55 @@ if (location.protocol === 'http:' || location.protocol === 'https:') {
     const timeout = setTimeout(() => controller.abort(), 6000);
     try {
       const response = await fetch(location.pathname, {cache:'no-store',signal:controller.signal});
-      if (!response.ok) return;
+      if (!response.ok) throw new Error();
       const body = await response.text();
       if (sequence !== updateSequence) return;
       const doc = new DOMParser().parseFromString(body, 'text/html');
+      if (!doc.getElementById('house-data-status')) throw new Error();
       let changed = false;
       for (const element of document.querySelectorAll('[data-live]')) {
         const fresh = doc.getElementById(element.id);
         if (fresh && fresh.innerHTML !== element.innerHTML) {
           if (element.id === 'daily-overview' || element.id === 'power-flow' || element.id === 'watts' ||
-              element.id === 'bitcoin' || element.id === 'solar-today' || element.id.endsWith('-gauge') ||
+              element.id === 'bitcoin' || element.id === 'solar-today' || element.id === 'solar-day-chart' || element.id.endsWith('-gauge') ||
               element.id === 'grid-reading' || element.id === 'battery-reading' || element.id === 'car-charging' ||
               element.id.endsWith('-money') || element.id.endsWith('-today') ||
-              element.id === 'battery-forecast' || element.id === 'house-data-status') changed = true;
+              element.id === 'house-data-status') changed = true;
           const valuesOpen = element.querySelector('.energy-values')?.open;
           element.innerHTML = fresh.innerHTML;
           if (valuesOpen) element.querySelector('.energy-values')?.setAttribute('open', '');
         }
       }
       reportPreview(changed);
-    } catch { /* Keep the last reading if the ESP32 is temporarily offline. */ }
+    } catch {
+      if (sequence !== updateSequence) return;
+      for (const icon of document.querySelectorAll('#house-data-status [data-source]')) {
+        const label = icon.dataset.source + ' · kontakt med kortet saknas';
+        icon.classList.remove('ready', 'stored');
+        icon.title = label;
+        icon.setAttribute('aria-label', label);
+      }
+    }
     finally { clearTimeout(timeout); if (repeat) setTimeout(update, 15000); }
   }
   const chargingControls = document.getElementById('charging-controls');
   const chargingNotice = document.getElementById('charging-notice');
+  const chargingTab = document.getElementById('house-charge-tab');
+  const chargingHistory = document.getElementById('charging-history');
+  let readingChargingHistory = false;
+  async function loadChargingHistory() {
+    if (!chargingTab?.checked || !chargingTab.closest('details').open || readingChargingHistory) return;
+    readingChargingHistory = true;
+    try {
+      const response = await fetch('/api/car-charging', {cache:'no-store'});
+      if (!response.ok) throw new Error();
+      chargingHistory.innerHTML = await response.text();
+    } catch { chargingHistory.textContent = 'Kunde inte läsa laddtillfällena från kortet.'; }
+    finally { readingChargingHistory = false; }
+  }
+  chargingTab?.addEventListener('change', loadChargingHistory);
+  chargingTab?.closest('details').addEventListener('toggle', loadChargingHistory);
+  if (chargingTab) setInterval(loadChargingHistory, 30000);
   let settingCharging = false;
   chargingControls?.addEventListener('click', async event => {
     const button = event.target.closest('button[data-charging-mode]');
@@ -773,6 +926,7 @@ if (location.protocol === 'http:' || location.protocol === 'https:') {
         {method:'POST', headers:{'X-Charging-Control':'dashboard'}, signal:controller.signal});
       if (!response.ok) throw new Error();
       await update(false);
+      loadChargingHistory();
     } catch { chargingNotice.textContent = 'Kunde inte ändra billaddningsstatus.'; }
     finally { clearTimeout(timeout); settingCharging = false; }
   });
@@ -782,6 +936,9 @@ if (location.protocol === 'http:' || location.protocol === 'https:') {
   const currentSchedule = document.getElementById('battery-current-schedule');
   const scheduleDay = document.getElementById('battery-schedule-day');
   const proposedSchedule = document.getElementById('battery-proposed-schedule');
+  const queued = document.getElementById('battery-queued');
+  const queuedTitle = document.getElementById('battery-queued-title');
+  const queuedPlan = document.getElementById('battery-queued-plan');
   const dateLabel = document.getElementById('battery-schedule-date');
   const scheduleNotice = document.getElementById('battery-schedule-notice');
   const applySchedule = document.getElementById('battery-apply');
@@ -829,15 +986,20 @@ if (location.protocol === 'http:' || location.protocol === 'https:') {
   }
   function showSchedule() {
     if (!schedule) return;
-    const plan = selectedPlan === null ? null : schedule.plans[selectedPlan];
+    const optimizing = selectedPlan === 3 && (requestOptimization || schedule.calculating);
+    const plan = selectedPlan === null || optimizing ? null : schedule.plans[selectedPlan];
     dateLabel.textContent = schedule.day;
     showCurrentSchedule();
     const storedOptimization = !!schedule.optimizedStored;
     const optimizedButton = proposals.querySelector('[data-choice="3"]');
     optimizedButton.textContent = storedOptimization ? 'Optimerat*' : 'Optimerat';
     optimizedButton.title = storedOptimization ? 'Bygger på sparade priser eller sparad väderprognos.' : '';
-    if (plan) {
-      scheduleTable(proposedSchedule, plan, false);
+    optimizedButton.disabled = schedule.calculating;
+    if (optimizing) proposedSchedule.textContent = 'Räknar fram morgondagens schema …';
+    else if (plan) {
+      if (selectedPlan === 3 && !plan.length)
+        proposedSchedule.textContent = 'Ingen lönsam körning hittades. Förslaget är att låta batteriet vila.';
+      else scheduleTable(proposedSchedule, plan, false);
       if (selectedPlan === 3 && storedOptimization) {
         const note = document.createElement('small');
         note.textContent = '* Beräknat med sparade eller äldre underlag.';
@@ -846,15 +1008,23 @@ if (location.protocol === 'http:' || location.protocol === 'https:') {
     }
     else proposedSchedule.textContent = selectedPlan === 3 ?
       (!schedule.live ? 'Optimering finns på det fysiska kortet.' :
-        schedule.forecastFailed ? 'Kunde inte räkna fram ett schema. Kortet behöver morgondagens priser, solprognos och lediga schemarader.' :
-        'Hämtar priser och solprognos …') : '';
+        schedule.forecastError || (schedule.forecastFailed ? 'Kunde inte räkna fram ett schema.' :
+        'Hämtar priser och solprognos …')) : '';
     applySchedule.disabled = !plan || !schedule.day || !schedule.live || activateBusy || schedule.busy ||
       (selectedPlan === 3 && schedule.calculating);
+    queued.hidden = !schedule.queued;
+    if (schedule.queued) {
+      queuedTitle.textContent = (schedule.queuedManual ? 'Manuellt valt' : 'Automatiskt valt') +
+        ' för ' + schedule.day + ' · läggs in från kl. 23:50';
+      if (schedule.queued.length) scheduleTable(queuedPlan, schedule.queued, false);
+      else queuedPlan.textContent = 'Batteriet vilar under dygnet.';
+    }
     automaticButton.setAttribute('aria-pressed', String(schedule.automatic));
-    automaticButton.disabled = automaticBusy || !schedule.live;
+    automaticButton.disabled = automaticBusy || !schedule.live || schedule.busy;
     automaticState.textContent = schedule.automatic ? 'På' : 'Av';
-    if (!automaticBusy) automaticNotice.textContent = schedule.automaticMessage ||
-      (schedule.automaticDay ? 'Förberett för ' + schedule.automaticDay + '.' : '');
+    if (!automaticBusy) automaticNotice.textContent = schedule.automatic && schedule.queuedManual
+      ? 'Det manuella valet gäller för det här dygnet.'
+      : schedule.automaticMessage || (schedule.automaticDay ? 'Förberett för ' + schedule.automaticDay + '.' : '');
     scheduleNotice.textContent = schedule.message ||
       (schedule.active ? 'Ett schema är valt för ' + schedule.active + '.' : '');
   }
@@ -896,7 +1066,7 @@ if (location.protocol === 'http:' || location.protocol === 'https:') {
     if (applySchedule.disabled) return;
     activateBusy = true;
     applySchedule.disabled = true;
-    scheduleNotice.textContent = 'Skickar schemat till kortet …';
+    scheduleNotice.textContent = 'Sparar förslaget på kortet …';
     try {
       const response = await fetch(scheduleApi + '?day=' + schedule.day + '&choice=' + selectedPlan,
         {method:'POST', headers:{'X-Battery-Schedule':'dashboard'}});

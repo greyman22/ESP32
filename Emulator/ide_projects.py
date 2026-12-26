@@ -10,6 +10,7 @@ import zipfile
 from pathlib import Path
 
 from build import BOARD as PROJECT_BOARD, CORE, DATA, SKETCHES, TOOLS, digest, flash_image, inputs, validate
+from deploy_ide import image_digest, store_snapshot
 
 BOARD = "arduino:esp32:nano_nora"
 BUILD_ROOT = TOOLS / "arbete" / "emulator-builds"
@@ -106,6 +107,24 @@ def save_build(folder, files, blobs):
         pending.unlink(missing_ok=True)
 
 
+def incremental_compile_args(folder, board, env):
+    """Let Arduino CLI own the persistent sketch and core caches.
+
+    Since Arduino CLI 1.0.4, --build-path bypasses the shared build cache.
+    --output-dir exports the finished binaries without setting the build path.
+    """
+    cache_dir = BUILD_ROOT / "core-cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    env["ARDUINO_BUILD_CACHE_PATH"] = str(cache_dir)
+    env["ARDUINO_BUILD_CACHE_COMPILATIONS_BEFORE_PURGE"] = "0"
+    env["ARDUINO_SKETCH_ALWAYS_EXPORT_BINARIES"] = "false"
+    # Keep exported images separate from Arduino's reusable object files.
+    output_dir = folder / ("project-output" if board == PROJECT_BOARD else "ide-output")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    args = ["compile", "--fqbn", board, "--jobs", "4", "--output-dir", str(output_dir), "--verbose"]
+    return args, output_dir
+
+
 def compile_project(sketch):
     folder = BUILD_ROOT / sketch.name
     files = source_files(sketch)
@@ -116,7 +135,7 @@ def compile_project(sketch):
         if previous is None:
             save_build(folder, files, existing[1])
         print("Använder det befintliga bygget.", flush=True)
-        return
+        return existing[1]
     show_source_changes(previous, files)
     ide_cli = DATA.parent / "Programs/Arduino IDE/resources/app/lib/backend/resources/arduino-cli.exe"
     cli = str(ide_cli) if ide_cli.is_file() else shutil.which("arduino-cli")
@@ -129,15 +148,12 @@ def compile_project(sketch):
         command.extend(["--config-file", str(config)])
     temp_dir = folder / "temp"
     temp_dir.mkdir(exist_ok=True)
-    cache_dir = BUILD_ROOT / "core-cache"
-    cache_dir.mkdir(exist_ok=True)
-    env = dict(os.environ, ARDUINO_DIRECTORIES_DATA=str(DATA), TEMP=str(temp_dir), TMP=str(temp_dir),
-               ARDUINO_BUILD_CACHE_PATH=str(cache_dir))
+    env = dict(os.environ, ARDUINO_DIRECTORIES_DATA=str(DATA), TEMP=str(temp_dir), TMP=str(temp_dir))
     tool_names = ("esp-x32", "esptool_py", "esp32s3-libs")
     project_tools = CORE.is_dir() and all((TOOLS / name).is_dir() for name in tool_names)
     board = PROJECT_BOARD if project_tools else BOARD
-    build_dir = folder / ("project-cache" if project_tools else "cache")
-    compile_args = ["compile", "--fqbn", board, "--jobs", "4", "--build-path", str(build_dir), "--verbose"]
+    compile_args, output_dir = incremental_compile_args(folder, board, env)
+    print("Arduino CLI cache: " + env["ARDUINO_BUILD_CACHE_PATH"], flush=True)
     if project_tools:
         print(f"Bygger {sketch.name} för Arduino Nano ESP32 med projektets ESP32-verktyg …", flush=True)
         env["ARDUINO_DIRECTORIES_USER"] = str(TOOLS / "board")
@@ -145,18 +161,28 @@ def compile_project(sketch):
             compile_args.extend(["--build-property", f"runtime.tools.{tool}.path={TOOLS / tool}"])
     else:
         print(f"Bygger {sketch.name} för Arduino Nano ESP32 med Arduino IDE:s kortpaket …", flush=True)
+    # Never package a leftover binary if a later export is incomplete.
+    # These are generated exports only; the working object cache and latest.zip stay intact.
+    for suffix in (".bin", ".bootloader.bin", ".partitions.bin"):
+        (output_dir / (sketch.name + ".ino" + suffix)).unlink(missing_ok=True)
     subprocess.run(command + compile_args + [str(sketch)], env=env, check=True)
-    blobs = read_ide_artifacts(build_dir, sketch.name)
+    blobs = read_ide_artifacts(output_dir, sketch.name)
     if source_files(sketch) != files:
         raise ValueError("Skissen ändrades under bygget. Starta ett nytt bygge.")
     print("Kontrollerar och sparar programfilen …", flush=True)
     save_build(folder, files, blobs)
     print("Bygget är klart och kan köras i emulatorn.", flush=True)
+    return blobs
 
 
 if __name__ == "__main__":
     try:
-        compile_project(projects()[sys.argv[1]])
+        sketch = projects()[sys.argv[1]]
+        blobs = compile_project(sketch)
+        if sketch.name == "SolarEdgeMonitor":
+            program = blobs["app.bin"]
+            snapshot = store_snapshot(program)
+            print(f"OTA-firmware: {snapshot} {image_digest(program) or '-'}", flush=True)
     except (IndexError, KeyError, OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"Bygget misslyckades: {error}", file=sys.stderr)
         raise SystemExit(1)

@@ -10,7 +10,10 @@ namespace BatteryPlan {
 constexpr unsigned LIMIT = 14;
 constexpr unsigned SIZE = 2 + LIMIT * 6;
 constexpr unsigned SLOTS = 96;
+constexpr float SIMPLE_PLAN_MARGIN_SEK = .10f;
 constexpr unsigned QUARTER_SECONDS = 900;
+constexpr unsigned LAST_CHARGE_HOUR = 21;
+constexpr unsigned HANDOVER_MINUTES = 10;
 enum Action : uint8_t { Idle, Charge, Discharge };
 enum Choice : uint8_t { Morning, Camel, Evening, Optimized, Choices };
 
@@ -97,19 +100,34 @@ inline bool forDay(const Block& base, const Plan& selected, uint8_t day, Block& 
   return true;
 }
 
-// Energy above the 1 kWh reserve, in steps of 75 Wh.
-constexpr unsigned LEVELS = 261;
-constexpr float STEP = .075f;
-constexpr float EFFICIENCY = .95f;
+// Energy above the 1 kWh reserve, up to 20.7 kWh nominal.
+constexpr float CHARGE_EFFICIENCY = .98f;
+constexpr float DISCHARGE_EFFICIENCY = .98f;
 constexpr float RESERVE_KWH = 1.f;
+constexpr float CAPACITY_KWH = 20.7f;
 constexpr float MAX_CHARGE_KW = 6.f;
-constexpr unsigned CHARGE_STEPS = 19; // 6 kW for 15 minutes at 95% efficiency.
-constexpr unsigned DISCHARGE_STEPS = 15; // Ceiling at 4 kW for 15 minutes.
-constexpr float MAX_OUTPUT_KWH = 1.f;
+constexpr unsigned CHARGE_STEPS = 20;
+// A full charging quarter increases the modeled battery by exactly 1.47 kWh.
+constexpr float STEP = MAX_CHARGE_KW / 4 * CHARGE_EFFICIENCY / CHARGE_STEPS;
+constexpr unsigned LEVELS = 1 + unsigned((CAPACITY_KWH - RESERVE_KWH) / STEP);
+constexpr unsigned DISCHARGE_STEPS = 15; // Upper bound for trace encoding.
+constexpr float PLANNED_DISCHARGE_KW = 2.5f;
+constexpr float MAX_OUTPUT_KWH = PLANNED_DISCHARGE_KW / 4;
 
 constexpr unsigned stateCount(unsigned limit) { return (limit + 1) * LEVELS * 3; }
 constexpr float dischargeLimit(float netDemand) {
   return netDemand <= 0 ? 0 : netDemand < MAX_OUTPUT_KWH ? netDemand : MAX_OUTPUT_KWH;
+}
+
+constexpr bool mayCharge(unsigned quarter) {
+  return quarter < LAST_CHARGE_HOUR * 4;
+}
+
+inline float conservativeLoad(float* samples, unsigned count) {
+  std::sort(samples, samples + count);
+  const unsigned rank = (count - 1) / 4;
+  const float fraction = (count - 1) % 4 / 4.f;
+  return samples[rank] + fraction * (samples[rank + 1] - samples[rank]);
 }
 
 inline float expectedDemand(float radiation, float temperature, float measuredLoad) {
@@ -120,7 +138,8 @@ inline float expectedDemand(float radiation, float temperature, float measuredLo
 }
 
 inline float remainingNet(Plan plan, uint8_t weekday, unsigned elapsed,
-                          float stored, float capacity, const float* demand, const float* prices) {
+                          float stored, float capacity, const float* demand, const float* prices,
+                          float reserveKwh = RESERVE_KWH) {
   if (plan.count > LIMIT || !std::isfinite(stored) || stored < 0 ||
       !std::isfinite(capacity) || capacity < stored || elapsed > SLOTS * QUARTER_SECONDS) return NAN;
   std::sort(plan.rows, plan.rows + plan.count, [](const Row& a, const Row& b) { return a.start < b.start; });
@@ -138,12 +157,13 @@ inline float remainingNet(Plan plan, uint8_t weekday, unsigned elapsed,
       const float price = prices[quarter];
       float energy = 0;
       if (row.action == Charge) {
-        energy = std::min(MAX_CHARGE_KW / 4 * fraction, (capacity - stored) / EFFICIENCY);
-        stored = std::min(capacity, stored + energy * EFFICIENCY);
-      } else if (row.action == Discharge && stored > RESERVE_KWH) {
+        energy = std::min(MAX_CHARGE_KW / 4 * fraction, (capacity - stored) / CHARGE_EFFICIENCY);
+        stored = std::min(capacity, stored + energy * CHARGE_EFFICIENCY);
+      } else if (row.action == Discharge && stored > reserveKwh) {
         if (!demand || !std::isfinite(demand[quarter])) return NAN;
-        const auto output = std::min(dischargeLimit(demand[quarter]) * fraction, (stored - RESERVE_KWH) * EFFICIENCY);
-        stored -= output / EFFICIENCY;
+        const auto output = std::min(dischargeLimit(demand[quarter]) * fraction,
+                                     (stored - reserveKwh) * DISCHARGE_EFFICIENCY);
+        stored -= output / DISCHARGE_EFFICIENCY;
         energy = -output;
       }
       if (energy) {
@@ -161,6 +181,29 @@ constexpr uint8_t encodeTrace(unsigned previous, int change) {
 }
 constexpr int levelChange(uint8_t trace) { return int(trace / 3) - int(DISCHARGE_STEPS); }
 static_assert((CHARGE_STEPS + DISCHARGE_STEPS) * 3 + 2 < 255, "Trace entry must fit in one byte");
+static_assert(DISCHARGE_STEPS * STEP * DISCHARGE_EFFICIENCY >= MAX_OUTPUT_KWH,
+              "Trace must encode a full discharge quarter");
+
+constexpr void addDischargeBuffer(Plan& plan, const float* prices, unsigned limit) {
+  constexpr unsigned endQuarter = (SLOTS * 15 - HANDOVER_MINUTES) / 15;
+  unsigned quarter = plan.count ? (plan.rows[plan.count - 1].end + 1) / 15 : LAST_CHARGE_HOUR * 4;
+  while (quarter < endQuarter) {
+    if (prices[quarter] < 0) {
+      ++quarter;
+      continue;
+    }
+    const unsigned start = quarter * 15;
+    do { ++quarter; } while (quarter < endQuarter && prices[quarter] >= 0);
+    const auto end = uint16_t(quarter * 15 - 1);
+    if (plan.count && plan.rows[plan.count - 1].action == Discharge &&
+        unsigned(plan.rows[plan.count - 1].end) + 1 == start) {
+      plan.rows[plan.count - 1].end = end;
+    } else {
+      if (plan.count >= limit) return;
+      plan.rows[plan.count++] = {uint16_t(start), end, Discharge, 0};
+    }
+  }
+}
 
 inline bool optimize(const float* prices, const float* radiation, const float* temperature,
                      const float* measuredLoad, uint8_t* trace, float* values, unsigned limit, Plan& plan) {
@@ -174,9 +217,9 @@ inline bool optimize(const float* prices, const float* radiation, const float* t
     if (!std::isfinite(price) || !std::isfinite(radiation[i]) || !std::isfinite(temperature[i])) return false;
     const float net = expectedDemand(radiation[i], temperature[i], measuredLoad[i]);
     const float output = dischargeLimit(net);
-    // Round the energy taken from storage up, while capping delivered energy at the load.
-    const unsigned dischargeSteps = unsigned(std::ceil(output / (STEP * EFFICIENCY)));
-    // Illustrative 60 ore/kWh import premium and 95% efficiency each way.
+    // Round down so the model never empties the battery faster than it can deliver power.
+    const unsigned dischargeSteps = unsigned(output / (STEP * DISCHARGE_EFFICIENCY));
+    // Illustrative 60 ore/kWh premium on imports only.
     const auto cost = [price](float grid) { return grid * (price + (grid > 0 ? .60f : 0)); };
     const unsigned parity = i % 2;
     const float* before = values + parity * states;
@@ -197,15 +240,22 @@ inline bool optimize(const float* prices, const float* radiation, const float* t
       };
       save(Idle, level, 0);
       const unsigned charge = std::min(CHARGE_STEPS, LEVELS - 1 - level);
-      if (charge) save(Charge, level + charge, STEP * charge / EFFICIENCY);
+      if (charge && mayCharge(i)) save(Charge, level + charge, STEP * charge / CHARGE_EFFICIENCY);
       const unsigned discharge = std::min(level, dischargeSteps);
-      if (discharge) save(Discharge, level - discharge, -std::min(output, STEP * discharge * EFFICIENCY));
+      if (discharge) save(Discharge, level - discharge,
+                          -std::min(output, STEP * discharge * DISCHARGE_EFFICIENCY));
     }
   }
-  unsigned best = 0;
+  unsigned best = 0, upToEight = 0, upToTen = 0;
   for (unsigned i = 1; i < states; ++i) {
-    if (i / 3 % LEVELS == 0 && values[i] > values[best] + .00001f) best = i;
+    if (i / 3 % LEVELS != 0) continue;
+    const unsigned periods = i / (3 * LEVELS);
+    if (values[i] > values[best] + .00001f) best = i;
+    if (periods <= 8 && values[i] > values[upToEight] + .00001f) upToEight = i;
+    if (periods <= 10 && values[i] > values[upToTen] + .00001f) upToTen = i;
   }
+  if (values[best] - values[upToEight] <= SIMPLE_PLAN_MARGIN_SEK + .00001f) best = upToEight;
+  else if (values[best] - values[upToTen] <= SIMPLE_PLAN_MARGIN_SEK + .00001f) best = upToTen;
   uint8_t actions[SLOTS];
   for (int i = SLOTS - 1; i >= 0; --i) {
     const auto action = actions[i] = best % 3;
@@ -225,6 +275,7 @@ inline bool optimize(const float* prices, const float* radiation, const float* t
     }
     first = end;
   }
+  addDischargeBuffer(plan, prices, limit);
   return true;
 }
 
